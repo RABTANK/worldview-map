@@ -1,4 +1,4 @@
-import type { Point } from './geom.js';
+import type { Point } from './types.js';
 
 export type Camera = { x: number; y: number; zoom: number };
 

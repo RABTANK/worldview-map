@@ -22,9 +22,8 @@ export function createRuntime(overrides: Partial<AppConfig> = {}): Runtime {
   const sqlite = openDatabase(config.dbPath);
   runMigrations(sqlite);
   const db = drizzle(sqlite, { schema });
-  const world = new WorldService(sqlite, db, {
+  const world = new WorldService(db, sqlite, {
     snapshotLimit: config.snapshotLimit,
-    conflictDistance: config.conflictDistance,
   });
   const keys = new KeyService(db);
   return { sqlite, db, config, world, keys };

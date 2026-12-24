@@ -10,100 +10,117 @@ export const apiKeys = sqliteTable('api_keys', {
   revokedAt: text('revoked_at'),
 });
 
-export const regions = sqliteTable(
-  'regions',
+export const maps = sqliteTable(
+  'maps',
   {
     id: text('id').primaryKey(),
-    parentId: text('parent_id').references((): AnySQLiteColumn => regions.id, { onDelete: 'cascade' }),
-    level: text('level').notNull(),
+    kind: text('kind').notNull(), // 'overworld' | 'tilemap'
     name: text('name').notNull(),
     description: text('description').notNull().default(''),
     tags: text('tags').notNull().default('[]'),
-    geometry: text('geometry').notNull(),
-    fill: text('fill').notNull().default('#3d6b58'),
-    stroke: text('stroke').notNull().default('#f0e2c0'),
-    sortOrder: integer('sort_order').notNull().default(0),
+    parentMapId: text('parent_map_id').references((): AnySQLiteColumn => maps.id, { onDelete: 'set null' }),
+    width: integer('width').notNull().default(1000),
+    height: integer('height').notNull().default(700),
+    tileSize: integer('tile_size').notNull().default(16),
+    tilesetId: text('tileset_id').notNull().default('old-procedural-16'),
+    ambient: text('ambient').notNull().default('day'),
+    revision: integer('revision').notNull().default(1),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
-    index('regions_parent_idx').on(table.parentId),
-    index('regions_level_idx').on(table.level),
+    index('maps_kind_idx').on(table.kind),
+    index('maps_parent_idx').on(table.parentMapId),
   ],
 );
 
-export const places = sqliteTable(
-  'places',
+export const overworldNodes = sqliteTable(
+  'overworld_nodes',
   {
     id: text('id').primaryKey(),
-    regionId: text('region_id')
+    mapId: text('map_id')
       .notNull()
-      .references(() => regions.id, { onDelete: 'cascade' }),
+      .references(() => maps.id, { onDelete: 'cascade' }),
     name: text('name').notNull(),
-    description: text('description').notNull().default(''),
-    tags: text('tags').notNull().default('[]'),
-    kind: text('kind').notNull().default('landmark'),
+    kind: text('kind').notNull().default('city'),
     x: real('x').notNull(),
     y: real('y').notNull(),
+    icon: text('icon').notNull().default('●'),
+    color: text('color').notNull().default('#e0b15a'),
+    size: integer('size').notNull().default(10),
+    description: text('description').notNull().default(''),
+    tags: text('tags').notNull().default('[]'),
+    targetMapId: text('target_map_id').references(() => maps.id, { onDelete: 'set null' }),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },
-  (table) => [index('places_region_idx').on(table.regionId)],
+  (table) => [index('overworld_nodes_map_idx').on(table.mapId)],
 );
 
-export const routes = sqliteTable(
-  'routes',
+export const overworldEdges = sqliteTable(
+  'overworld_edges',
   {
     id: text('id').primaryKey(),
-    regionId: text('region_id')
+    mapId: text('map_id')
       .notNull()
-      .references(() => regions.id, { onDelete: 'cascade' }),
-    name: text('name').notNull(),
-    kind: text('kind').notNull(),
-    geometry: text('geometry').notNull(),
-    width: integer('width'),
-    style: text('style'),
+      .references(() => maps.id, { onDelete: 'cascade' }),
+    fromNodeId: text('from_node_id')
+      .notNull()
+      .references(() => overworldNodes.id, { onDelete: 'cascade' }),
+    toNodeId: text('to_node_id')
+      .notNull()
+      .references(() => overworldNodes.id, { onDelete: 'cascade' }),
+    name: text('name').notNull().default(''),
+    kind: text('kind').notNull().default('road'),
+    waypoints: text('waypoints').notNull().default('[]'),
+    bidirectional: integer('bidirectional').notNull().default(1),
+    color: text('color'),
+    description: text('description').notNull().default(''),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },
-  (table) => [index('routes_region_idx').on(table.regionId), index('routes_kind_idx').on(table.kind)],
+  (table) => [index('overworld_edges_map_idx').on(table.mapId)],
 );
 
-export const indoorFloors = sqliteTable(
-  'indoor_floors',
+export const mapLayers = sqliteTable(
+  'map_layers',
   {
     id: text('id').primaryKey(),
-    regionId: text('region_id')
+    mapId: text('map_id')
       .notNull()
-      .references(() => regions.id, { onDelete: 'cascade' }),
-    floorIndex: integer('floor_index').notNull(),
-    name: text('name').notNull(),
-    width: integer('width').notNull(),
-    height: integer('height').notNull(),
-    createdAt: text('created_at').notNull(),
+      .references(() => maps.id, { onDelete: 'cascade' }),
+    layerKey: text('layer_key').notNull(), // 'ground' | 'decal' | 'object' | 'overhead'
+    data: text('data').notNull().default('{}'), // sparse JSON: {"x,y": "tileType"}
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
-    uniqueIndex('floors_region_index_uq').on(table.regionId, table.floorIndex),
-    index('floors_region_idx').on(table.regionId),
+    uniqueIndex('map_layers_map_key_uq').on(table.mapId, table.layerKey),
+    index('map_layers_map_idx').on(table.mapId),
   ],
 );
 
-export const indoorTiles = sqliteTable(
-  'indoor_tiles',
+export const portals = sqliteTable(
+  'portals',
   {
     id: text('id').primaryKey(),
-    floorId: text('floor_id')
+    sourceMapId: text('source_map_id')
       .notNull()
-      .references(() => indoorFloors.id, { onDelete: 'cascade' }),
+      .references(() => maps.id, { onDelete: 'cascade' }),
     x: integer('x').notNull(),
     y: integer('y').notNull(),
-    tileType: text('tile_type').notNull(),
-    meta: text('meta').notNull().default('{}'),
+    width: integer('width').notNull().default(1),
+    height: integer('height').notNull().default(1),
+    kind: text('kind').notNull().default('door'),
+    label: text('label').notNull().default(''),
+    targetMapId: text('target_map_id').references(() => maps.id, { onDelete: 'set null' }),
+    targetX: integer('target_x').notNull().default(0),
+    targetY: integer('target_y').notNull().default(0),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
   },
   (table) => [
-    uniqueIndex('tiles_floor_xy_uq').on(table.floorId, table.x, table.y),
-    index('tiles_floor_idx').on(table.floorId),
+    index('portals_source_idx').on(table.sourceMapId),
+    index('portals_target_idx').on(table.targetMapId),
   ],
 );
 

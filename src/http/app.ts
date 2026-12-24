@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -5,31 +6,29 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import fastifyStatic from '@fastify/static';
+import { z } from 'zod';
 import { AppError } from '../domain/errors.js';
 import { hasScope } from '../domain/auth.js';
 import { RateLimiter } from '../domain/rate-limit.js';
-import type { Actor, Scope } from '../shared/types.js';
+import { TILE_DEFS, TILE_TYPES } from '../shared/tiles.js';
+import {
+  EDGE_KINDS,
+  LAYER_KEYS,
+  NODE_KINDS,
+  PORTAL_KINDS,
+  type Actor,
+  type LayerKey,
+  type PaintOp,
+  type Scope,
+} from '../shared/types.js';
 import type { Runtime } from '../runtime.js';
 import { openapi } from './openapi.js';
-import {
-  createKeySchema,
-  createPlaceSchema,
-  createRegionSchema,
-  createRouteSchema,
-  floorBodySchema,
-  parseBody,
-  patchFloorSchema,
-  patchPlaceSchema,
-  patchRegionSchema,
-  patchRouteSchema,
-  rollbackSchema,
-  setTilesSchema,
-  snapshotSchema,
-} from './schemas.js';
 
 const require = createRequire(import.meta.url);
 const swaggerDist = path.dirname(require.resolve('swagger-ui-dist/package.json'));
-const webDist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../web/dist');
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const webDist = path.join(rootDir, 'web/dist');
+const cartographerDocPath = path.join(rootDir, 'docs/CARTOGRAPHER.md');
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -41,15 +40,197 @@ const DOCS_HTML = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <title>世界观地图 API</title>
-  <link rel="stylesheet" href="/docs/assets/swagger-ui.css" />
+  <title>世界观地图 v4 API</title>
+  <link rel="stylesheet" href="./docs/assets/swagger-ui.css" />
 </head>
 <body>
   <div id="swagger"></div>
-  <script src="/docs/assets/swagger-ui-bundle.js"></script>
-  <script src="/docs/init.js"></script>
+  <script src="./docs/assets/swagger-ui-bundle.js"></script>
+  <script src="./docs/init.js"></script>
 </body>
 </html>`;
+
+export function getCartographerPromptPayload() {
+  let prompt = '';
+  try {
+    prompt = fs.readFileSync(cartographerDocPath, 'utf-8');
+  } catch {
+    prompt = '世界观地图 v4 制图规范文档未找到。';
+  }
+  return {
+    version: '4.0.0',
+    prompt,
+    layers: [...LAYER_KEYS],
+    nodeKinds: [...NODE_KINDS],
+    edgeKinds: [...EDGE_KINDS],
+    portalKinds: [...PORTAL_KINDS],
+    tiles: TILE_TYPES.map((id) => ({
+      id,
+      ...TILE_DEFS[id],
+    })),
+    paintOps: [
+      { op: 'fill_rect', fields: ['layer', 'x', 'y', 'width', 'height', 'tile'] },
+      { op: 'stroke_rect', fields: ['layer', 'x', 'y', 'width', 'height', 'tile'] },
+      { op: 'draw_line', fields: ['layer', 'x1', 'y1', 'x2', 'y2', 'tile', 'width?'] },
+      { op: 'set_tiles', fields: ['layer', 'tiles: [{x,y,tile}]'] },
+      { op: 'clear_rect', fields: ['layer', 'x', 'y', 'width', 'height'] },
+    ],
+    endpoints: {
+      prompt: 'GET /api/cartographer/prompt',
+      tiles: 'GET /api/cartographer/tiles',
+      overworld: 'GET /api/overworld',
+      upsertNode: 'POST /api/overworld/nodes',
+      upsertEdge: 'POST /api/overworld/edges',
+      tree: 'GET /api/maps/tree',
+      listMaps: 'GET /api/maps',
+      createMap: 'POST /api/maps',
+      getMap: 'GET /api/maps/:id',
+      updateMap: 'PATCH /api/maps/:id',
+      deleteMap: 'DELETE /api/maps/:id?confirm=true',
+      paint: 'POST /api/maps/:id/paint',
+      patchTiles: 'PATCH /api/maps/:id/tiles',
+      upsertPortal: 'POST /api/portals',
+      deletePortal: 'DELETE /api/portals/:id?confirm=true',
+      validate: 'GET /api/validate',
+      search: 'GET /api/search?q=...',
+      snapshots: 'GET /api/snapshots',
+      createSnapshot: 'POST /api/snapshots',
+    },
+  };
+}
+
+function parseBody<T>(schema: z.ZodType<T>, body: unknown): T {
+  const result = schema.safeParse(body);
+  if (!result.success) {
+    throw new AppError(400, 'VALIDATION', result.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '));
+  }
+  return result.data;
+}
+
+const nodeSchema = z.object({
+  id: z.string().optional(),
+  mapId: z.string().optional(),
+  name: z.string().min(1).max(80),
+  kind: z.enum(NODE_KINDS).optional(),
+  x: z.number().finite(),
+  y: z.number().finite(),
+  icon: z.string().max(8).optional(),
+  color: z.string().optional(),
+  size: z.number().finite().optional(),
+  description: z.string().max(4000).optional(),
+  tags: z.array(z.string()).max(12).optional(),
+  targetMapId: z.string().nullable().optional(),
+});
+
+const edgeSchema = z.object({
+  id: z.string().optional(),
+  mapId: z.string().optional(),
+  fromNodeId: z.string().min(1),
+  toNodeId: z.string().min(1),
+  name: z.string().max(80).optional(),
+  kind: z.enum(EDGE_KINDS).optional(),
+  waypoints: z.array(z.object({ x: z.number().finite(), y: z.number().finite() })).max(32).optional(),
+  bidirectional: z.boolean().optional(),
+  color: z.string().nullable().optional(),
+  description: z.string().max(4000).optional(),
+});
+
+const createMapSchema = z.object({
+  id: z.string().optional(),
+  name: z.string().min(1).max(80),
+  description: z.string().max(4000).optional(),
+  tags: z.array(z.string()).max(12).optional(),
+  parentMapId: z.string().nullable().optional(),
+  width: z.number().int().min(4).max(128).optional(),
+  height: z.number().int().min(4).max(128).optional(),
+  tileSize: z.number().int().min(8).max(64).optional(),
+  tilesetId: z.string().max(64).optional(),
+  ambient: z.string().max(32).optional(),
+  baseTile: z.string().optional(),
+});
+
+const patchMapSchema = z.object({
+  name: z.string().min(1).max(80).optional(),
+  description: z.string().max(4000).optional(),
+  tags: z.array(z.string()).max(12).optional(),
+  parentMapId: z.string().nullable().optional(),
+  ambient: z.string().max(32).optional(),
+  tilesetId: z.string().max(64).optional(),
+});
+
+const paintOpSchema = z.discriminatedUnion('op', [
+  z.object({
+    op: z.literal('fill_rect'),
+    layer: z.enum(LAYER_KEYS),
+    x: z.number().int(),
+    y: z.number().int(),
+    width: z.number().int().min(1).max(128),
+    height: z.number().int().min(1).max(128),
+    tile: z.string().min(1),
+  }),
+  z.object({
+    op: z.literal('stroke_rect'),
+    layer: z.enum(LAYER_KEYS),
+    x: z.number().int(),
+    y: z.number().int(),
+    width: z.number().int().min(1).max(128),
+    height: z.number().int().min(1).max(128),
+    tile: z.string().min(1),
+  }),
+  z.object({
+    op: z.literal('draw_line'),
+    layer: z.enum(LAYER_KEYS),
+    x1: z.number().int(),
+    y1: z.number().int(),
+    x2: z.number().int(),
+    y2: z.number().int(),
+    tile: z.string().min(1),
+    width: z.number().int().min(1).max(8).optional(),
+  }),
+  z.object({
+    op: z.literal('set_tiles'),
+    layer: z.enum(LAYER_KEYS),
+    tiles: z.array(z.object({ x: z.number().int(), y: z.number().int(), tile: z.string().min(1) })).max(4096),
+  }),
+  z.object({
+    op: z.literal('clear_rect'),
+    layer: z.enum(LAYER_KEYS),
+    x: z.number().int(),
+    y: z.number().int(),
+    width: z.number().int().min(1).max(128),
+    height: z.number().int().min(1).max(128),
+  }),
+]);
+
+const paintBodySchema = z.object({ ops: z.array(paintOpSchema).min(1).max(500) });
+
+const tilePatchSchema = z.object({
+  layer: z.enum(LAYER_KEYS),
+  tiles: z.array(z.object({ x: z.number().int(), y: z.number().int(), tile: z.string().min(1) })).min(1).max(4096),
+});
+
+const portalSchema = z.object({
+  id: z.string().optional(),
+  sourceMapId: z.string().min(1),
+  x: z.number().int(),
+  y: z.number().int(),
+  width: z.number().int().min(1).max(8).optional(),
+  height: z.number().int().min(1).max(8).optional(),
+  kind: z.enum(PORTAL_KINDS).optional(),
+  label: z.string().max(80).optional(),
+  targetMapId: z.string().nullable().optional(),
+  targetX: z.number().int().optional(),
+  targetY: z.number().int().optional(),
+  createReturnPortal: z.boolean().optional(),
+  returnLabel: z.string().max(80).optional(),
+});
+
+const snapshotSchema = z.object({ label: z.string().min(1).max(120) });
+const rollbackSchema = z.object({ confirm: z.boolean().optional() });
+const createKeySchema = z.object({
+  name: z.string().min(1).max(80),
+  scopes: z.array(z.string()).min(1),
+});
 
 function pathnameOf(url: string): string {
   return url.split('?')[0] ?? url;
@@ -57,7 +238,14 @@ function pathnameOf(url: string): string {
 
 function isPublic(url: string): boolean {
   const pathname = pathnameOf(url);
-  if (pathname === '/health' || pathname === '/api/openapi.json') return true;
+  if (
+    pathname === '/health' ||
+    pathname === '/api/openapi.json' ||
+    pathname === '/api/cartographer/prompt' ||
+    pathname === '/api/cartographer/tiles'
+  ) {
+    return true;
+  }
   if (pathname === '/docs' || pathname.startsWith('/docs/')) return true;
   return !pathname.startsWith('/api');
 }
@@ -72,12 +260,6 @@ function requiredScope(method: string, url: string): Scope {
 
 function queryFlag(value: unknown): boolean {
   return value === true || value === 'true' || value === '1';
-}
-
-function num(value: unknown): number | undefined {
-  if (value == null || value === '') return undefined;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : Number.NaN;
 }
 
 export type AppOptions = {
@@ -107,7 +289,7 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     reply.status(404).send({ error: { code: 'NOT_FOUND', message: `找不到 ${request.method} ${pathname}` } });
   });
 
-  app.addHook('onRequest', async (request, reply) => {
+  app.addHook('onRequest', async (_request, reply) => {
     reply.header('cache-control', 'no-store');
   });
 
@@ -124,7 +306,7 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
         reply.header('retry-after', String(ipLimit.retryAfterSec));
         throw new AppError(429, 'RATE_LIMITED', '请求过于频繁');
       }
-      throw new AppError(401, 'UNAUTHORIZED', '缺少或无效的 API Key');
+      throw new AppError(401, 'UNAUTHORIZED', '缺少或无效的访问密码 / API Key');
     }
     const limit = limiter.hit(actor.keyId);
     if (!limit.ok) {
@@ -141,124 +323,100 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   await app.register(cors, { origin: [/^http:\/\/localhost:\d+$/, /^http:\/\/127\.0\.0\.1:\d+$/] });
   await app.register(helmet, { contentSecurityPolicy: false, crossOriginEmbedderPolicy: false });
 
-  app.get('/health', async () => ({ ok: true, service: 'worldview-map', version: '3.0.0' }));
+  // Public endpoints
+  app.get('/health', async () => ({ ok: true, service: 'worldview-map', version: '4.0.0' }));
   app.get('/api/openapi.json', async () => openapi);
+  app.get('/api/cartographer/prompt', async () => getCartographerPromptPayload());
+  app.get('/api/cartographer/tiles', async () => ({
+    version: '4.0.0',
+    source: 'old-branch procedural 16x16',
+    tiles: TILE_TYPES.map((id) => ({ id, ...TILE_DEFS[id] })),
+  }));
   app.get('/docs', async (_request, reply) => reply.type('text/html; charset=utf-8').send(DOCS_HTML));
   app.get('/docs/init.js', async (_request, reply) => {
     reply.type('application/javascript');
-    return "window.ui = SwaggerUIBundle({ url: '/api/openapi.json', dom_id: '#swagger' });";
+    return "window.ui = SwaggerUIBundle({ url: './api/openapi.json', dom_id: '#swagger' });";
   });
 
+  // Auth info
   app.get('/api/me', async (request) => ({
     id: request.actor.keyId,
     name: request.actor.name,
     scopes: request.actor.scopes,
   }));
 
-  app.get('/api/map/view', async (request) => {
-    const query = request.query as { regionId?: string; floorId?: string };
-    const regionId = query.regionId || null;
-    return world.getView(regionId, query.floorId || null);
+  // Overworld
+  app.get('/api/overworld', async (request) => {
+    const query = request.query as { mapId?: string };
+    return world.getOverworld(query.mapId);
   });
 
-  app.get('/api/regions', async (request) => {
-    const query = request.query as { parentId?: string; all?: string };
-    if (queryFlag(query.all)) return { regions: world.listRegions() };
-    return { regions: world.listChildren(query.parentId || null) };
+  app.post('/api/overworld/nodes', async (request, reply) => {
+    const body = parseBody(nodeSchema, request.body);
+    return reply.status(200).send(world.upsertNode(body, request.actor));
   });
 
-  app.post('/api/regions', async (request, reply) => {
-    const body = parseBody(createRegionSchema, request.body);
-    const region = world.createRegion(body, request.actor);
-    return reply.status(201).send(region);
-  });
-
-  app.get('/api/regions/:id', async (request) => world.getRegion((request.params as { id: string }).id));
-
-  app.patch('/api/regions/:id', async (request) => {
-    const body = parseBody(patchRegionSchema, request.body);
-    return world.updateRegion((request.params as { id: string }).id, body, request.actor);
-  });
-
-  app.delete('/api/regions/:id', async (request) => {
-    const query = request.query as { confirm?: string; cascade?: string };
-    return world.deleteRegion(
-      (request.params as { id: string }).id,
-      { confirm: queryFlag(query.confirm), cascade: queryFlag(query.cascade) },
-      request.actor,
-    );
-  });
-
-  app.get('/api/regions/:id/children', async (request) => ({
-    regions: world.listChildren((request.params as { id: string }).id),
-  }));
-
-  app.get('/api/regions/:id/context', async (request) => {
-    const params = request.params as { id: string };
-    const query = request.query as { floorId?: string };
-    return world.getView(params.id, query.floorId || null);
-  });
-
-  app.get('/api/places', async (request) => {
-    const query = request.query as Record<string, string | undefined>;
-    const minX = num(query.minX);
-    const minY = num(query.minY);
-    const maxX = num(query.maxX);
-    const maxY = num(query.maxY);
-    for (const value of [minX, minY, maxX, maxY]) {
-      if (Number.isNaN(value)) throw new AppError(400, 'VALIDATION', '范围坐标必须是数字');
-    }
-    return {
-      places: world.listPlaces({
-        regionId: query.regionId || undefined,
-        q: query.q,
-        minX,
-        minY,
-        maxX,
-        maxY,
-      }),
-    };
-  });
-
-  app.post('/api/places', async (request, reply) => {
-    const body = parseBody(createPlaceSchema, request.body);
-    return reply.status(201).send(world.createPlace(body, request.actor));
-  });
-
-  app.get('/api/places/:id', async (request) => world.getPlace((request.params as { id: string }).id));
-
-  app.patch('/api/places/:id', async (request) => {
-    const body = parseBody(patchPlaceSchema, request.body);
-    return world.updatePlace((request.params as { id: string }).id, body, request.actor);
-  });
-
-  app.delete('/api/places/:id', async (request) => {
+  app.delete('/api/overworld/nodes/:id', async (request) => {
     const query = request.query as { confirm?: string };
-    world.deletePlace((request.params as { id: string }).id, queryFlag(query.confirm), request.actor);
-    return { ok: true };
+    return world.deleteNode((request.params as { id: string }).id, queryFlag(query.confirm), request.actor);
   });
 
-  app.get('/api/routes', async (request) => {
-    const query = request.query as { regionId?: string; q?: string };
-    return { routes: world.listRoutes({ regionId: query.regionId, q: query.q }) };
+  app.post('/api/overworld/edges', async (request, reply) => {
+    const body = parseBody(edgeSchema, request.body);
+    return reply.status(200).send(world.upsertEdge(body, request.actor));
   });
 
-  app.post('/api/routes', async (request, reply) => {
-    const body = parseBody(createRouteSchema, request.body);
-    return reply.status(201).send(world.createRoute(body, request.actor));
-  });
-
-  app.get('/api/routes/:id', async (request) => world.getRoute((request.params as { id: string }).id));
-
-  app.patch('/api/routes/:id', async (request) => {
-    const body = parseBody(patchRouteSchema, request.body);
-    return world.updateRoute((request.params as { id: string }).id, body, request.actor);
-  });
-
-  app.delete('/api/routes/:id', async (request) => {
+  app.delete('/api/overworld/edges/:id', async (request) => {
     const query = request.query as { confirm?: string };
-    world.deleteRoute((request.params as { id: string }).id, queryFlag(query.confirm), request.actor);
-    return { ok: true };
+    return world.deleteEdge((request.params as { id: string }).id, queryFlag(query.confirm), request.actor);
+  });
+
+  // Maps & Scenes
+  app.get('/api/maps', async () => ({ maps: world.listMaps() }));
+  app.get('/api/maps/tree', async () => ({ tree: world.getTree() }));
+
+  app.post('/api/maps', async (request, reply) => {
+    const body = parseBody(createMapSchema, request.body);
+    return reply.status(201).send(world.createScene(body, request.actor));
+  });
+
+  app.get('/api/maps/:id', async (request) => world.getScene((request.params as { id: string }).id));
+
+  app.patch('/api/maps/:id', async (request) => {
+    const body = parseBody(patchMapSchema, request.body);
+    return world.updateScene((request.params as { id: string }).id, body, request.actor);
+  });
+
+  app.delete('/api/maps/:id', async (request) => {
+    const query = request.query as { confirm?: string };
+    return world.deleteScene((request.params as { id: string }).id, queryFlag(query.confirm), request.actor);
+  });
+
+  app.post('/api/maps/:id/paint', async (request) => {
+    const body = parseBody(paintBodySchema, request.body);
+    return world.paintOps((request.params as { id: string }).id, body.ops as PaintOp[], request.actor);
+  });
+
+  app.patch('/api/maps/:id/tiles', async (request) => {
+    const body = parseBody(tilePatchSchema, request.body);
+    return world.setTilePatch((request.params as { id: string }).id, body.layer as LayerKey, body.tiles, request.actor);
+  });
+
+  // Portals
+  app.post('/api/portals', async (request) => {
+    const body = parseBody(portalSchema, request.body);
+    return world.upsertPortal(body, request.actor);
+  });
+
+  app.delete('/api/portals/:id', async (request) => {
+    const query = request.query as { confirm?: string };
+    return world.deletePortal((request.params as { id: string }).id, queryFlag(query.confirm), request.actor);
+  });
+
+  // Validate & Search
+  app.get('/api/validate', async (request) => {
+    const query = request.query as { mapId?: string };
+    return world.validate(query.mapId);
   });
 
   app.get('/api/search', async (request) => {
@@ -266,102 +424,50 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     return world.search(query.q ?? '');
   });
 
-  app.get('/api/buildings/:id/floors', async (request) => ({
-    floors: world.listFloors((request.params as { id: string }).id),
-  }));
-
-  app.post('/api/buildings/:id/floors', async (request, reply) => {
-    const params = request.params as { id: string };
-    const body = parseBody(floorBodySchema, request.body);
-    return reply.status(201).send(world.createFloor({ ...body, regionId: params.id }, request.actor));
-  });
-
-  app.get('/api/floors/:id', async (request) => world.getFloor((request.params as { id: string }).id));
-
-  app.patch('/api/floors/:id', async (request) => {
-    const body = parseBody(patchFloorSchema, request.body);
-    return world.updateFloor((request.params as { id: string }).id, body, request.actor);
-  });
-
-  app.delete('/api/floors/:id', async (request) => {
-    const query = request.query as { confirm?: string };
-    world.deleteFloor((request.params as { id: string }).id, queryFlag(query.confirm), request.actor);
-    return { ok: true };
-  });
-
-  app.put('/api/floors/:id/tiles', async (request) => {
-    const body = parseBody(setTilesSchema, request.body);
-    return world.setTiles((request.params as { id: string }).id, body.tiles, request.actor);
-  });
-
+  // Snapshots & Logs
   app.get('/api/snapshots', async () => ({ snapshots: world.listSnapshots() }));
-
   app.post('/api/snapshots', async (request, reply) => {
     const body = parseBody(snapshotSchema, request.body);
-    return reply.status(201).send(world.createSnapshot(request.actor, body.label, 'manual'));
+    return reply.status(201).send(world.createSnapshot(body.label, 'manual', request.actor));
   });
-
   app.get('/api/snapshots/:id', async (request) => world.getSnapshot((request.params as { id: string }).id));
-
   app.post('/api/snapshots/:id/rollback', async (request) => {
     const body = parseBody(rollbackSchema, request.body ?? {});
-    return world.rollback((request.params as { id: string }).id, body.confirm, request.actor);
+    return world.rollbackSnapshot((request.params as { id: string }).id, Boolean(body.confirm), request.actor);
   });
 
   app.get('/api/logs', async (request) => {
     const query = request.query as { limit?: string };
-    const limit = query.limit ? Number(query.limit) : 50;
-    if (!Number.isFinite(limit)) throw new AppError(400, 'VALIDATION', 'limit 必须是数字');
-    return { logs: world.listLogs(limit) };
+    return { logs: world.listLogs(Number(query.limit ?? 100)) };
   });
 
+  // Keys
   app.get('/api/keys', async () => ({ keys: keys.list() }));
-
   app.post('/api/keys', async (request, reply) => {
     const body = parseBody(createKeySchema, request.body);
-    const created = keys.create(body);
-    return reply.status(201).send({
-      token: created.token,
-      key: created.key,
-      warning: '明文只返回这一次，数据库只保存哈希。',
-    });
+    return reply.status(201).send(keys.create(body));
+  });
+  app.delete('/api/keys/:id', async (request) => keys.revoke((request.params as { id: string }).id));
+
+  // Static assets
+  await app.register(fastifyStatic, {
+    root: swaggerDist,
+    prefix: '/docs/assets/',
+    decorateReply: false,
   });
 
-  app.delete('/api/keys/:id', async (request) => {
-    const query = request.query as { confirm?: string };
-    if (!queryFlag(query.confirm)) throw new AppError(400, 'CONFIRMATION_REQUIRED', '吊销密钥需要 confirm=true');
-    return keys.revoke((request.params as { id: string }).id);
-  });
-
-  if (options.serveStatic !== false) {
+  if (options.serveStatic !== false && fs.existsSync(webDist)) {
     await app.register(fastifyStatic, {
-      root: swaggerDist,
-      prefix: '/docs/assets/',
-      decorateReply: false,
-      index: false,
+      root: webDist,
+      prefix: '/',
+      decorateReply: true,
     });
+    app.get('/', async (_request, reply) => reply.sendFile('index.html'));
   }
 
   return app;
 }
 
-export async function listen(app: FastifyInstance, runtime: Runtime): Promise<void> {
-  const indexFile = path.join(webDist, 'index.html');
-  const { existsSync } = await import('node:fs');
-  if (existsSync(indexFile)) {
-    await app.register(fastifyStatic, {
-      root: webDist,
-      prefix: '/',
-      decorateReply: false,
-      index: 'index.html',
-    });
-  } else {
-    app.get('/', async () => ({
-      service: 'worldview-map',
-      docs: '/docs',
-      health: '/health',
-      hint: '前端尚未构建。运行 npm start（会先构建）或 npm run dev。',
-    }));
-  }
-  await app.listen({ port: runtime.config.port, host: runtime.config.host });
+export async function listen(app: FastifyInstance, runtime: Runtime): Promise<string> {
+  return app.listen({ port: runtime.config.port, host: runtime.config.host });
 }

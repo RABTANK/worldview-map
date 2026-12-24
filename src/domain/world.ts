@@ -1,1067 +1,197 @@
+import { eq, asc, desc } from 'drizzle-orm';
 import type Database from 'better-sqlite3';
-import { and, asc, desc, eq, isNull, like, or } from 'drizzle-orm';
-import { auditLogs, indoorFloors, indoorTiles, places, regions, routes, snapshots } from '../db/schema.js';
-import { distance, translatePolygon, type LineString } from '../shared/geom.js';
-import { expectedParentLevel, LEVEL_LABEL, LEVELS, type RegionLevel } from '../shared/levels.js';
-import { isTileType, type TileType } from '../shared/tiles.js';
-import type { Actor, AuditEntry, Floor, IndoorView, MapView, Place, Region, Route, RouteKind, SnapshotMeta, Tile } from '../shared/types.js';
-import type { DB } from './auth.js';
-import { hasScope } from './auth.js';
+import { auditLogs, mapLayers, maps, overworldEdges, overworldNodes, portals, snapshots } from '../db/schema.js';
+import { hasScope, type DB } from './auth.js';
 import { AppError } from './errors.js';
+import { newId, normalizeName, normalizeTags, nowIso } from './validate.js';
 import {
-  newId,
-  normalizeColor,
-  normalizeDescription,
-  normalizeKind,
-  normalizeName,
-  normalizeTags,
-  normalizeRouteKind,
-  normalizeRouteStyle,
-  normalizeRouteWidth,
-  nowIso,
-  requireCoord,
-  requireId,
-  requireLineString,
-  requireLevel,
-  requirePolygon,
-} from './validate.js';
+  isTileType,
+  isWalkableTile,
+  normalizeTileType,
+  parseTileKey,
+  tileKey,
+} from '../shared/tiles.js';
+import {
+  EDGE_KINDS,
+  LAYER_KEYS,
+  NODE_KINDS,
+  PORTAL_KINDS,
+  type Actor,
+  type AuditLog,
+  type EdgeKind,
+  type LayerKey,
+  type LayerMap,
+  type MapKind,
+  type MapMeta,
+  type MapScene,
+  type MapTreeNode,
+  type NodeKind,
+  type OverworldEdge,
+  type OverworldNode,
+  type OverworldView,
+  type PaintOp,
+  type Point,
+  type Portal,
+  type PortalKind,
+  type SnapshotMeta,
+  type ValidationIssue,
+  type ValidationReport,
+} from '../shared/types.js';
 
-type RegionRow = typeof regions.$inferSelect;
-type PlaceRow = typeof places.$inferSelect;
-type FloorRow = typeof indoorFloors.$inferSelect;
-type TileRow = typeof indoorTiles.$inferSelect;
-type RouteRow = typeof routes.$inferSelect;
+export type WorldOptions = {
+  snapshotLimit?: number;
+};
 
 type SnapshotPayload = {
-  regions: Region[];
-  places: Place[];
-  routes?: Route[];
-  floors: Floor[];
-  tiles: Tile[];
+  version: 4;
+  maps: (typeof maps.$inferSelect)[];
+  overworldNodes: (typeof overworldNodes.$inferSelect)[];
+  overworldEdges: (typeof overworldEdges.$inferSelect)[];
+  mapLayers: (typeof mapLayers.$inferSelect)[];
+  portals: (typeof portals.$inferSelect)[];
 };
 
-export type RegionInput = {
-  id?: string;
-  parentId?: string | null;
-  level: string;
-  name: string;
-  description?: string;
-  tags?: string[];
-  geometry: unknown;
-  fill?: string;
-  stroke?: string;
-  sortOrder?: number;
-};
-
-export type RegionPatch = {
-  parentId?: string | null;
-  level?: string;
-  name?: string;
-  description?: string;
-  tags?: string[];
-  geometry?: unknown;
-  fill?: string;
-  stroke?: string;
-  sortOrder?: number;
-};
-
-export type PlaceInput = {
-  id?: string;
-  regionId: string;
-  name: string;
-  description?: string;
-  tags?: string[];
-  kind?: string;
-  x: number;
-  y: number;
-  ignoreConflict?: boolean;
-};
-
-export type PlacePatch = {
-  regionId?: string;
-  name?: string;
-  description?: string;
-  tags?: string[];
-  kind?: string;
-  x?: number;
-  y?: number;
-  ignoreConflict?: boolean;
-};
-
-export type RouteInput = {
-  id?: string;
-  regionId: string;
-  name: string;
-  kind?: string;
-  geometry: unknown;
-  width?: number | null;
-  style?: string | null;
-};
-
-export type RoutePatch = {
-  regionId?: string;
-  name?: string;
-  kind?: string;
-  geometry?: unknown;
-  width?: number | null;
-  style?: string | null;
-};
-
-export type FloorInput = {
-  id?: string;
-  regionId: string;
-  floorIndex: number;
-  name: string;
-  width: number;
-  height: number;
-};
-
-export type FloorPatch = {
-  floorIndex?: number;
-  name?: string;
-  width?: number;
-  height?: number;
-};
-
-export type TileInput = {
-  x: number;
-  y: number;
-  tileType: string;
-  meta?: Record<string, unknown>;
-};
-
-const AUTO_PREFIX = 'auto:';
-
-function parseJson<T>(text: string, fallback: T): T {
+function parseJson<T>(raw: string, fallback: T): T {
   try {
-    return JSON.parse(text) as T;
+    return JSON.parse(raw) as T;
   } catch {
     return fallback;
   }
 }
 
-function toRegion(row: RegionRow): Region {
+function toMapMeta(row: typeof maps.$inferSelect): MapMeta {
   return {
     id: row.id,
-    parentId: row.parentId,
-    level: requireLevel(row.level),
+    kind: row.kind as MapKind,
     name: row.name,
     description: row.description,
     tags: parseJson<string[]>(row.tags, []),
-    geometry: requirePolygon(parseJson(row.geometry, null)),
-    fill: row.fill,
-    stroke: row.stroke,
-    sortOrder: row.sortOrder,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-  };
-}
-
-function toPlace(row: PlaceRow): Place {
-  return {
-    id: row.id,
-    regionId: row.regionId,
-    name: row.name,
-    description: row.description,
-    tags: parseJson<string[]>(row.tags, []),
-    kind: row.kind,
-    x: row.x,
-    y: row.y,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-  };
-}
-
-function toFloor(row: FloorRow): Floor {
-  return {
-    id: row.id,
-    regionId: row.regionId,
-    floorIndex: row.floorIndex,
-    name: row.name,
+    parentMapId: row.parentMapId,
     width: row.width,
     height: row.height,
+    tileSize: row.tileSize,
+    tilesetId: row.tilesetId,
+    ambient: row.ambient,
+    revision: row.revision,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
 }
 
-function toTile(row: TileRow): Tile {
-  const tileType = row.tileType;
-  if (!isTileType(tileType)) throw new AppError(500, 'INTERNAL', '数据损坏');
+function toNode(row: typeof overworldNodes.$inferSelect): OverworldNode {
   return {
     id: row.id,
-    floorId: row.floorId,
+    mapId: row.mapId,
+    name: row.name,
+    kind: row.kind as NodeKind,
     x: row.x,
     y: row.y,
-    tileType,
-    meta: parseJson<Record<string, unknown>>(row.meta, {}),
-  };
-}
-
-function toRoute(row: RouteRow): Route {
-  return {
-    id: row.id,
-    regionId: row.regionId,
-    name: row.name,
-    kind: normalizeRouteKind(row.kind),
-    geometry: requireLineString(parseJson<LineString | null>(row.geometry, null)),
-    width: row.width,
-    style: row.style,
+    icon: row.icon,
+    color: row.color,
+    size: row.size,
+    description: row.description,
+    tags: parseJson<string[]>(row.tags, []),
+    targetMapId: row.targetMapId,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
+}
+
+function toEdge(row: typeof overworldEdges.$inferSelect): OverworldEdge {
+  return {
+    id: row.id,
+    mapId: row.mapId,
+    fromNodeId: row.fromNodeId,
+    toNodeId: row.toNodeId,
+    name: row.name,
+    kind: row.kind as EdgeKind,
+    waypoints: parseJson<Point[]>(row.waypoints, []),
+    bidirectional: row.bidirectional === 1,
+    color: row.color,
+    description: row.description,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function toPortal(row: typeof portals.$inferSelect): Portal {
+  return {
+    id: row.id,
+    sourceMapId: row.sourceMapId,
+    x: row.x,
+    y: row.y,
+    width: row.width,
+    height: row.height,
+    kind: row.kind as PortalKind,
+    label: row.label,
+    targetMapId: row.targetMapId,
+    targetX: row.targetX,
+    targetY: row.targetY,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function toSnapshotMeta(row: typeof snapshots.$inferSelect): SnapshotMeta {
+  return {
+    id: row.id,
+    label: row.label,
+    reason: row.reason,
+    actorKeyId: row.actorKeyId,
+    createdAt: row.createdAt,
+  };
+}
+
+function emptyLayers(): LayerMap {
+  return { ground: {}, decal: {}, object: {}, overhead: {} };
+}
+
+function assertLayer(layer: string): LayerKey {
+  if (!(LAYER_KEYS as readonly string[]).includes(layer)) {
+    throw new AppError(400, 'VALIDATION', `无效图层: ${layer}`);
+  }
+  return layer as LayerKey;
+}
+
+function assertMapId(id: string): string {
+  const clean = id.trim();
+  if (!/^[A-Za-z0-9_-]{1,80}$/.test(clean)) {
+    throw new AppError(400, 'VALIDATION', 'ID 只能包含字母、数字、下划线和短横线（1–80 位）');
+  }
+  return clean;
+}
+
+function assertColor(color: string | null | undefined, fallback: string): string {
+  if (!color) return fallback;
+  const c = color.trim();
+  if (!/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(c)) {
+    throw new AppError(400, 'VALIDATION', `无效颜色: ${color}`);
+  }
+  return c;
+}
+
+function clampCoord(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.round(val)));
 }
 
 export class WorldService {
+  private snapshotLimit: number;
+
   constructor(
-    private sqlite: Database.Database,
     private db: DB,
-    private options: { snapshotLimit: number; conflictDistance: number },
-  ) {}
-
-  listChildren(parentId: string | null): Region[] {
-    const rows = parentId
-      ? this.db.select().from(regions).where(eq(regions.parentId, parentId)).all()
-      : this.db.select().from(regions).where(isNull(regions.parentId)).all();
-    return rows
-      .map(toRegion)
-      .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, 'zh'));
+    private sqlite: Database.Database,
+    options: WorldOptions = {},
+  ) {
+    this.snapshotLimit = options.snapshotLimit ?? 30;
   }
 
-  listRegions(): Region[] {
-    return this.db.select().from(regions).all().map(toRegion);
-  }
-
-  getRegion(id: string): Region {
-    const row = this.db.select().from(regions).where(eq(regions.id, id)).get();
-    if (!row) throw new AppError(404, 'NOT_FOUND', '区域不存在');
-    return toRegion(row);
-  }
-
-  createRegion(input: RegionInput, actor: Actor): Region {
-    const id = requireId(input.id);
-    if (this.db.select().from(regions).where(eq(regions.id, id)).get()) {
-      throw new AppError(409, 'CONFLICT', '区域 id 已存在');
-    }
-    const level = requireLevel(input.level);
-    const parentId = this.normalizeParent(level, input.parentId ?? null);
-    const geometry = requirePolygon(input.geometry);
-    const timestamp = nowIso();
-    const region: Region = {
-      id,
-      parentId,
-      level,
-      name: normalizeName(input.name),
-      description: normalizeDescription(input.description),
-      tags: normalizeTags(input.tags),
-      geometry,
-      fill: normalizeColor(input.fill, '#3d6b58'),
-      stroke: normalizeColor(input.stroke, '#f0e2c0'),
-      sortOrder: this.requireSort(input.sortOrder),
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    };
-    this.insertRegion(region);
-    this.audit(actor, 'region.create', 'region', region.id, { name: region.name, level: region.level });
-    return region;
-  }
-
-  updateRegion(id: string, patch: RegionPatch, actor: Actor): Region {
-    const current = this.getRegion(id);
-    const level = patch.level == null ? current.level : requireLevel(patch.level);
-    const parentId = patch.parentId === undefined ? current.parentId : this.normalizeParent(level, patch.parentId);
-    if (level !== current.level && this.listChildren(id).length > 0) {
-      throw new AppError(409, 'CONFLICT', '存在子区域时不能更改层级');
-    }
-    this.assertParentMatches(level, parentId);
-    if (parentId) this.assertNotDescendant(id, parentId);
-    const next: Region = {
-      ...current,
-      parentId,
-      level,
-      name: patch.name == null ? current.name : normalizeName(patch.name),
-      description: patch.description == null ? current.description : normalizeDescription(patch.description),
-      tags: patch.tags == null ? current.tags : normalizeTags(patch.tags),
-      geometry: patch.geometry == null ? current.geometry : requirePolygon(patch.geometry),
-      fill: patch.fill == null ? current.fill : normalizeColor(patch.fill, current.fill),
-      stroke: patch.stroke == null ? current.stroke : normalizeColor(patch.stroke, current.stroke),
-      sortOrder: patch.sortOrder == null ? current.sortOrder : this.requireSort(patch.sortOrder),
-      updatedAt: nowIso(),
-    };
-    this.db
-      .update(regions)
-      .set({
-        parentId: next.parentId,
-        level: next.level,
-        name: next.name,
-        description: next.description,
-        tags: JSON.stringify(next.tags),
-        geometry: JSON.stringify(next.geometry),
-        fill: next.fill,
-        stroke: next.stroke,
-        sortOrder: next.sortOrder,
-        updatedAt: next.updatedAt,
-      })
-      .where(eq(regions.id, id))
-      .run();
-    this.audit(actor, 'region.update', 'region', id, { name: next.name });
-    return next;
-  }
-
-  deleteRegion(id: string, options: { confirm: boolean; cascade: boolean }, actor: Actor): { snapshotId: string } {
-    if (!options.confirm) throw new AppError(400, 'CONFIRMATION_REQUIRED', '删除区域需要 confirm=true');
-    const region = this.getRegion(id);
-    const descendants = this.descendantIds(id);
-    const hasNested = descendants.length > 1;
-    if (hasNested && !options.cascade) {
-      throw new AppError(409, 'CONFLICT', '目标包含子区域，需要 cascade=true');
-    }
-    const snapshot = this.createSnapshot(actor, `删除区域前：${region.name}`, 'auto:before_delete');
-    const remove = this.sqlite.transaction(() => {
-      for (const regionId of [...descendants].reverse()) this.deleteRegionRow(regionId);
-    });
-    remove();
-    this.audit(actor, 'region.delete', 'region', id, { name: region.name, cascade: options.cascade }, snapshot.id);
-    return { snapshotId: snapshot.id };
-  }
-
-  listRoutes(filter: { regionId?: string; q?: string } = {}): Route[] {
-    let rows = filter.regionId
-      ? this.db.select().from(routes).where(eq(routes.regionId, filter.regionId)).all()
-      : this.db.select().from(routes).all();
-    if (filter.q) {
-      const needle = filter.q.trim().toLowerCase();
-      rows = rows.filter((row) => row.name.toLowerCase().includes(needle) || row.kind.includes(needle));
-    }
-    return rows.map(toRoute).sort((a, b) => a.name.localeCompare(b.name, 'zh'));
-  }
-
-  getRoute(id: string): Route {
-    const row = this.db.select().from(routes).where(eq(routes.id, id)).get();
-    if (!row) throw new AppError(404, 'NOT_FOUND', '道路不存在');
-    return toRoute(row);
-  }
-
-  createRoute(input: RouteInput, actor: Actor): Route {
-    const id = requireId(input.id);
-    if (this.db.select().from(routes).where(eq(routes.id, id)).get()) {
-      throw new AppError(409, 'CONFLICT', '道路 id 已存在');
-    }
-    this.getRegion(input.regionId);
-    const timestamp = nowIso();
-    const route: Route = {
-      id,
-      regionId: input.regionId,
-      name: normalizeName(input.name),
-      kind: normalizeRouteKind(input.kind),
-      geometry: requireLineString(input.geometry),
-      width: normalizeRouteWidth(input.width),
-      style: normalizeRouteStyle(input.style),
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    };
-    this.insertRoute(route);
-    this.audit(actor, 'route.create', 'route', route.id, { name: route.name, kind: route.kind });
-    return route;
-  }
-
-  updateRoute(id: string, patch: RoutePatch, actor: Actor): Route {
-    if (Object.keys(patch).length === 0) throw new AppError(400, 'VALIDATION', '至少提供一个字段');
-    const current = this.getRoute(id);
-    if (patch.regionId !== undefined) this.getRegion(patch.regionId);
-    const next: Route = {
-      ...current,
-      regionId: patch.regionId ?? current.regionId,
-      name: patch.name == null ? current.name : normalizeName(patch.name),
-      kind: patch.kind == null ? current.kind : normalizeRouteKind(patch.kind),
-      geometry: patch.geometry == null ? current.geometry : requireLineString(patch.geometry),
-      width: patch.width === undefined ? current.width : normalizeRouteWidth(patch.width),
-      style: patch.style === undefined ? current.style : normalizeRouteStyle(patch.style),
-      updatedAt: nowIso(),
-    };
-    this.db
-      .update(routes)
-      .set({
-        regionId: next.regionId,
-        name: next.name,
-        kind: next.kind,
-        geometry: JSON.stringify(next.geometry),
-        width: next.width,
-        style: next.style,
-        updatedAt: next.updatedAt,
-      })
-      .where(eq(routes.id, id))
-      .run();
-    this.audit(actor, 'route.update', 'route', id, { name: next.name, kind: next.kind });
-    return next;
-  }
-
-  deleteRoute(id: string, confirm: boolean, actor: Actor): void {
-    if (!confirm) throw new AppError(400, 'CONFIRMATION_REQUIRED', '删除道路需要 confirm=true');
-    const route = this.getRoute(id);
-    this.db.delete(routes).where(eq(routes.id, id)).run();
-    this.audit(actor, 'route.delete', 'route', id, { name: route.name, regionId: route.regionId });
-  }
-
-  listPlaces(filter: {
-    regionId?: string;
-    minX?: number;
-    minY?: number;
-    maxX?: number;
-    maxY?: number;
-    q?: string;
-  }): Place[] {
-    const bounds = [filter.minX, filter.minY, filter.maxX, filter.maxY];
-    const boundCount = bounds.filter((value) => value != null).length;
-    if (boundCount !== 0 && boundCount !== 4) {
-      throw new AppError(400, 'VALIDATION', '范围查询需要同时提供 minX、minY、maxX、maxY');
-    }
-    let rows = filter.regionId
-      ? this.db.select().from(places).where(eq(places.regionId, filter.regionId)).all()
-      : this.db.select().from(places).all();
-    if (filter.q) {
-      const needle = filter.q.trim().toLowerCase();
-      rows = rows.filter((row) => row.name.toLowerCase().includes(needle) || row.tags.toLowerCase().includes(needle));
-    }
-    if (boundCount === 4) {
-      const minX = filter.minX as number;
-      const minY = filter.minY as number;
-      const maxX = filter.maxX as number;
-      const maxY = filter.maxY as number;
-      rows = rows.filter((row) => row.x >= minX && row.x <= maxX && row.y >= minY && row.y <= maxY);
-    }
-    return rows.map(toPlace).sort((a, b) => a.name.localeCompare(b.name, 'zh'));
-  }
-
-  getPlace(id: string): Place {
-    const row = this.db.select().from(places).where(eq(places.id, id)).get();
-    if (!row) throw new AppError(404, 'NOT_FOUND', '地点不存在');
-    return toPlace(row);
-  }
-
-  createPlace(input: PlaceInput, actor: Actor): Place {
-    const id = requireId(input.id);
-    if (this.db.select().from(places).where(eq(places.id, id)).get()) {
-      throw new AppError(409, 'CONFLICT', '地点 id 已存在');
-    }
-    this.getRegion(input.regionId);
-    const x = requireCoord(input.x, 'x');
-    const y = requireCoord(input.y, 'y');
-    this.assertNoConflict(input.regionId, x, y, Boolean(input.ignoreConflict));
-    const timestamp = nowIso();
-    const place: Place = {
-      id,
-      regionId: input.regionId,
-      name: normalizeName(input.name),
-      description: normalizeDescription(input.description),
-      tags: normalizeTags(input.tags),
-      kind: normalizeKind(input.kind),
-      x,
-      y,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    };
-    this.insertPlace(place);
-    this.audit(actor, 'place.create', 'place', place.id, { name: place.name, regionId: place.regionId });
-    return place;
-  }
-
-  updatePlace(id: string, patch: PlacePatch, actor: Actor): Place {
-    const current = this.getPlace(id);
-    const regionId = patch.regionId ?? current.regionId;
-    this.getRegion(regionId);
-    const x = patch.x == null ? current.x : requireCoord(patch.x, 'x');
-    const y = patch.y == null ? current.y : requireCoord(patch.y, 'y');
-    this.assertNoConflict(regionId, x, y, Boolean(patch.ignoreConflict), id);
-    const next: Place = {
-      ...current,
-      regionId,
-      name: patch.name == null ? current.name : normalizeName(patch.name),
-      description: patch.description == null ? current.description : normalizeDescription(patch.description),
-      tags: patch.tags == null ? current.tags : normalizeTags(patch.tags),
-      kind: patch.kind == null ? current.kind : normalizeKind(patch.kind),
-      x,
-      y,
-      updatedAt: nowIso(),
-    };
-    this.db
-      .update(places)
-      .set({
-        regionId: next.regionId,
-        name: next.name,
-        description: next.description,
-        tags: JSON.stringify(next.tags),
-        kind: next.kind,
-        x: next.x,
-        y: next.y,
-        updatedAt: next.updatedAt,
-      })
-      .where(eq(places.id, id))
-      .run();
-    this.audit(actor, 'place.update', 'place', id, { name: next.name });
-    return next;
-  }
-
-  upsertPlace(input: PlaceInput, actor: Actor): Place {
-    if (input.id && this.db.select().from(places).where(eq(places.id, input.id)).get()) {
-      return this.updatePlace(input.id, input, actor);
-    }
-    return this.createPlace(input, actor);
-  }
-
-  deletePlace(id: string, confirm: boolean, actor: Actor): void {
-    if (!confirm) throw new AppError(400, 'CONFIRMATION_REQUIRED', '删除地点需要 confirm=true');
-    const place = this.getPlace(id);
-    this.db.delete(places).where(eq(places.id, id)).run();
-    this.audit(actor, 'place.delete', 'place', id, { name: place.name });
-  }
-
-  listFloors(regionId: string): Floor[] {
-    this.assertBuilding(regionId);
-    return this.db
-      .select()
-      .from(indoorFloors)
-      .where(eq(indoorFloors.regionId, regionId))
-      .orderBy(asc(indoorFloors.floorIndex))
-      .all()
-      .map(toFloor);
-  }
-
-  getFloor(id: string): Floor & { tiles: Tile[] } {
-    const row = this.db.select().from(indoorFloors).where(eq(indoorFloors.id, id)).get();
-    if (!row) throw new AppError(404, 'NOT_FOUND', '楼层不存在');
-    const tiles = this.db.select().from(indoorTiles).where(eq(indoorTiles.floorId, id)).all().map(toTile);
-    return { ...toFloor(row), tiles };
-  }
-
-  createFloor(input: FloorInput, actor: Actor): Floor {
-    this.assertBuilding(input.regionId);
-    const id = requireId(input.id);
-    if (this.db.select().from(indoorFloors).where(eq(indoorFloors.id, id)).get()) {
-      throw new AppError(409, 'CONFLICT', '楼层 id 已存在');
-    }
-    const width = this.requireGridSize(input.width, 'width');
-    const height = this.requireGridSize(input.height, 'height');
-    const duplicate = this.db
-      .select()
-      .from(indoorFloors)
-      .where(and(eq(indoorFloors.regionId, input.regionId), eq(indoorFloors.floorIndex, input.floorIndex)))
-      .get();
-    if (duplicate) throw new AppError(409, 'CONFLICT', '该建筑已有相同楼层序号');
-    const timestamp = nowIso();
-    const floor: Floor = {
-      id,
-      regionId: input.regionId,
-      floorIndex: this.requireFloorIndex(input.floorIndex),
-      name: normalizeName(input.name),
-      width,
-      height,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    };
-    this.insertFloor(floor);
-    this.audit(actor, 'floor.create', 'floor', floor.id, { regionId: floor.regionId, name: floor.name });
-    return floor;
-  }
-
-  updateFloor(id: string, patch: FloorPatch, actor: Actor): Floor {
-    const current = this.getFloor(id);
-    const width = patch.width == null ? current.width : this.requireGridSize(patch.width, 'width');
-    const height = patch.height == null ? current.height : this.requireGridSize(patch.height, 'height');
-    const floorIndex = patch.floorIndex == null ? current.floorIndex : this.requireFloorIndex(patch.floorIndex);
-    if (floorIndex !== current.floorIndex) {
-      const duplicate = this.db
-        .select()
-        .from(indoorFloors)
-        .where(and(eq(indoorFloors.regionId, current.regionId), eq(indoorFloors.floorIndex, floorIndex)))
-        .get();
-      if (duplicate && duplicate.id !== id) throw new AppError(409, 'CONFLICT', '该建筑已有相同楼层序号');
-    }
-    const next: Floor = {
-      ...current,
-      floorIndex,
-      name: patch.name == null ? current.name : normalizeName(patch.name),
-      width,
-      height,
-      updatedAt: nowIso(),
-    };
-    const run = this.sqlite.transaction(() => {
-      this.db
-        .update(indoorFloors)
-        .set({
-          floorIndex: next.floorIndex,
-          name: next.name,
-          width: next.width,
-          height: next.height,
-          updatedAt: next.updatedAt,
-        })
-        .where(eq(indoorFloors.id, id))
-        .run();
-      if (width < current.width || height < current.height) {
-        const tiles = this.db.select().from(indoorTiles).where(eq(indoorTiles.floorId, id)).all();
-        for (const tile of tiles) {
-          if (tile.x >= width || tile.y >= height) {
-            this.db.delete(indoorTiles).where(eq(indoorTiles.id, tile.id)).run();
-          }
-        }
-      }
-    });
-    run();
-    this.audit(actor, 'floor.update', 'floor', id, { name: next.name });
-    return next;
-  }
-
-  upsertFloor(input: FloorInput, actor: Actor): Floor {
-    if (input.id) {
-      const existing = this.db.select().from(indoorFloors).where(eq(indoorFloors.id, input.id)).get();
-      if (existing) return this.updateFloor(input.id, input, actor);
-    }
-    return this.createFloor(input, actor);
-  }
-
-  deleteFloor(id: string, confirm: boolean, actor: Actor): void {
-    if (!confirm) throw new AppError(400, 'CONFIRMATION_REQUIRED', '删除楼层需要 confirm=true');
-    const floor = this.getFloor(id);
-    const run = this.sqlite.transaction(() => {
-      this.db.delete(indoorTiles).where(eq(indoorTiles.floorId, id)).run();
-      this.db.delete(indoorFloors).where(eq(indoorFloors.id, id)).run();
-    });
-    run();
-    this.audit(actor, 'floor.delete', 'floor', id, { name: floor.name });
-  }
-
-  setTiles(floorId: string, tiles: TileInput[], actor: Actor): Floor & { tiles: Tile[] } {
-    const floor = this.getFloor(floorId);
-    const seen = new Set<string>();
-    const next: Tile[] = [];
-    for (const tile of tiles) {
-      if (!Number.isInteger(tile.x) || !Number.isInteger(tile.y)) {
-        throw new AppError(400, 'VALIDATION', 'tile 坐标必须是整数');
-      }
-      if (tile.x < 0 || tile.y < 0 || tile.x >= floor.width || tile.y >= floor.height) {
-        throw new AppError(400, 'VALIDATION', 'tile 坐标超出楼层范围');
-      }
-      if (!isTileType(tile.tileType)) throw new AppError(400, 'VALIDATION', `未知 tile 类型 ${tile.tileType}`);
-      const key = `${tile.x},${tile.y}`;
-      if (seen.has(key)) throw new AppError(400, 'VALIDATION', `重复的 tile 坐标 ${key}`);
-      seen.add(key);
-      const meta = tile.meta ?? {};
-      if (JSON.stringify(meta).length > 500) throw new AppError(400, 'VALIDATION', 'tile meta 过长');
-      next.push({
-        id: newId(),
-        floorId,
-        x: tile.x,
-        y: tile.y,
-        tileType: tile.tileType,
-        meta,
-      });
-    }
-    const run = this.sqlite.transaction(() => {
-      this.db.delete(indoorTiles).where(eq(indoorTiles.floorId, floorId)).run();
-      for (const tile of next) this.insertTile(tile);
-      this.db.update(indoorFloors).set({ updatedAt: nowIso() }).where(eq(indoorFloors.id, floorId)).run();
-    });
-    run();
-    this.audit(actor, 'tiles.replace', 'floor', floorId, { count: next.length });
-    return this.getFloor(floorId);
-  }
-
-  getView(regionId: string | null, floorId?: string | null): MapView {
-    if (!regionId) {
-      const children = this.listChildren(null);
-      return {
-        region: null,
-        breadcrumb: [],
-        children,
-        places: [],
-        routes: [],
-        indoor: null,
-        summary: this.summarize(null, children, [], [], null),
-      };
-    }
-    const region = this.getRegion(regionId);
-    const children = region.level === 'building' ? [] : this.listChildren(region.id);
-    const placeRows = this.listPlaces({ regionId: region.id });
-    const routeRows = this.listRoutes({ regionId: region.id });
-    const indoor = region.level === 'building' ? this.indoorView(region.id, floorId ?? null) : null;
-    return {
-      region,
-      breadcrumb: this.breadcrumb(region),
-      children,
-      places: placeRows,
-      routes: routeRows,
-      indoor,
-      summary: this.summarize(region, children, placeRows, routeRows, indoor),
-    };
-  }
-
-  search(query: string): { regions: Region[]; places: Place[] } {
-    const q = query.trim();
-    if (!q) throw new AppError(400, 'VALIDATION', '搜索词不能为空');
-    if (q.length > 80) throw new AppError(400, 'VALIDATION', '搜索词过长');
-    const needle = `%${q.replace(/[%_]/g, '')}%`;
-    const regionRows = this.db
-      .select()
-      .from(regions)
-      .where(or(like(regions.name, needle), like(regions.description, needle), like(regions.tags, needle)))
-      .limit(40)
-      .all();
-    const placeRows = this.db
-      .select()
-      .from(places)
-      .where(or(like(places.name, needle), like(places.description, needle), like(places.tags, needle)))
-      .limit(40)
-      .all();
-    return { regions: regionRows.map(toRegion), places: placeRows.map(toPlace) };
-  }
-
-  createSnapshot(actor: Actor, label: string, reason = 'manual'): SnapshotMeta {
-    const cleanLabel = label.trim().slice(0, 120);
-    if (!cleanLabel) throw new AppError(400, 'VALIDATION', '快照标签不能为空');
-    if (reason !== 'manual' && !reason.startsWith(AUTO_PREFIX)) {
-      throw new AppError(400, 'VALIDATION', '非法快照原因');
-    }
-    const payload = this.capture();
-    const meta: SnapshotMeta = {
-      id: newId(),
-      label: cleanLabel,
-      reason,
-      actorKeyId: actor.keyId,
-      createdAt: nowIso(),
-    };
-    const run = this.sqlite.transaction(() => {
-      this.db
-        .insert(snapshots)
-        .values({ ...meta, payload: JSON.stringify(payload) })
-        .run();
-      this.pruneSnapshots(meta.id);
-    });
-    run();
-    this.audit(actor, 'snapshot.create', 'snapshot', meta.id, { label: meta.label, reason: meta.reason });
-    return meta;
-  }
-
-  listSnapshots(): SnapshotMeta[] {
-    return this.db
-      .select({
-        id: snapshots.id,
-        label: snapshots.label,
-        reason: snapshots.reason,
-        actorKeyId: snapshots.actorKeyId,
-        createdAt: snapshots.createdAt,
-      })
-      .from(snapshots)
-      .orderBy(asc(snapshots.createdAt))
-      .all()
-      .reverse();
-  }
-
-  getSnapshot(id: string): SnapshotMeta & { payload: SnapshotPayload } {
-    const row = this.db.select().from(snapshots).where(eq(snapshots.id, id)).get();
-    if (!row) throw new AppError(404, 'NOT_FOUND', '快照不存在');
-    return {
-      id: row.id,
-      label: row.label,
-      reason: row.reason,
-      actorKeyId: row.actorKeyId,
-      createdAt: row.createdAt,
-      payload: parseJson<SnapshotPayload>(row.payload, { regions: [], places: [], routes: [], floors: [], tiles: [] }),
-    };
-  }
-
-  rollback(id: string, confirm: boolean, actor: Actor): { restoredSnapshotId: string; backupSnapshotId: string } {
-    if (!hasScope(actor, 'admin')) throw new AppError(403, 'FORBIDDEN', '回滚需要 admin 权限');
-    if (!confirm) throw new AppError(400, 'CONFIRMATION_REQUIRED', '回滚需要 confirm=true');
-    const snapshot = this.getSnapshot(id);
-    const backup = this.createSnapshot(actor, `回滚前自动备份`, 'auto:before_rollback');
-    try {
-      this.restore(snapshot.payload);
-    } catch (error) {
-      if (error instanceof AppError) throw error;
-      throw new AppError(500, 'INTERNAL', '快照载荷无法恢复');
-    }
-    this.audit(actor, 'snapshot.rollback', 'snapshot', id, { backupId: backup.id });
-    return { restoredSnapshotId: id, backupSnapshotId: backup.id };
-  }
-
-  listLogs(limit = 50): AuditEntry[] {
-    const size = Math.min(Math.max(limit, 1), 200);
-    return this.db
-      .select()
-      .from(auditLogs)
-      .orderBy(desc(auditLogs.createdAt))
-      .limit(size)
-      .all()
-      .map((row) => ({
-        id: row.id,
-        actorKeyId: row.actorKeyId,
-        actorName: row.actorName,
-        action: row.action,
-        entityType: row.entityType,
-        entityId: row.entityId,
-        detail: parseJson(row.detail, {}),
-        snapshotId: row.snapshotId,
-        createdAt: row.createdAt,
-      }));
-  }
-
-  /** 供测试与校正使用：把多边形整体平移，仍走更新校验。 */
-  translateRegion(id: string, dx: number, dy: number, actor: Actor): Region {
-    const region = this.getRegion(id);
-    return this.updateRegion(id, { geometry: translatePolygon(region.geometry, dx, dy) }, actor);
-  }
-
-  private indoorView(regionId: string, floorId: string | null): IndoorView {
-    const floors = this.listFloors(regionId);
-    if (floors.length === 0) return { floors: [], activeFloor: null };
-    const selected = floors.find((floor) => floor.id === floorId) ?? floors[0];
-    return { floors, activeFloor: this.getFloor(selected.id) };
-  }
-
-  private summarize(region: Region | null, children: Region[], placeRows: Place[], routeRows: Route[], indoor: IndoorView | null): string {
-    const head = region ? `${region.name}（${LEVEL_LABEL[region.level]}）` : '世界根';
-    const childText = children.length ? children.map((child) => child.name).join('、') : '无';
-    const placeText = placeRows.length ? placeRows.map((place) => place.name).join('、') : '无';
-    const lines = [
-      head,
-      `直接子区域 ${children.length} 个：${childText}`,
-      `地点 ${placeRows.length} 个：${placeText}`,
-      `道路 ${routeRows.length} 条：${routeRows.length ? routeRows.map((route) => route.name).join('、') : '无'}`,
-    ];
-    if (indoor) {
-      lines.push(
-        indoor.floors.length
-          ? `室内楼层 ${indoor.floors.length} 层，当前「${indoor.activeFloor?.name ?? ''}」`
-          : '建筑尚无室内楼层',
-      );
-    }
-    lines.push('坐标是当前区域的局部平面坐标，y 向下为正，不是经纬度。只应编辑直接子级，避免跨层重叠。');
-    return lines.join('\n');
-  }
-
-  private assertBuilding(regionId: string): Region {
-    const region = this.getRegion(regionId);
-    if (region.level !== 'building') throw new AppError(400, 'VALIDATION', '只有建筑可以拥有室内楼层');
-    return region;
-  }
-
-  private requireSort(value: number | undefined): number {
-    const sort = value ?? 0;
-    if (!Number.isInteger(sort) || sort < -10000 || sort > 10000) {
-      throw new AppError(400, 'VALIDATION', 'sortOrder 需为 -10000 到 10000 的整数');
-    }
-    return sort;
-  }
-
-  private requireFloorIndex(value: number): number {
-    if (!Number.isInteger(value) || value < -20 || value > 200) {
-      throw new AppError(400, 'VALIDATION', 'floorIndex 需为 -20 到 200 的整数');
-    }
-    return value;
-  }
-
-  private requireGridSize(value: number, label: string): number {
-    if (!Number.isInteger(value) || value < 1 || value > 64) {
-      throw new AppError(400, 'VALIDATION', `${label} 需为 1–64 的整数`);
-    }
-    return value;
-  }
-
-  private normalizeParent(level: RegionLevel, parentId: string | null): string | null {
-    this.assertParentMatches(level, parentId);
-    return parentId;
-  }
-
-  private assertParentMatches(level: RegionLevel, parentId: string | null): void {
-    const expected = expectedParentLevel(level);
-    if (!expected) {
-      if (parentId) throw new AppError(400, 'VALIDATION', '大陆不能有父区域');
-      return;
-    }
-    if (!parentId) throw new AppError(400, 'VALIDATION', `${LEVEL_LABEL[level]}必须属于${LEVEL_LABEL[expected]}`);
-    const parent = this.getRegion(parentId);
-    if (parent.level !== expected) {
-      throw new AppError(400, 'VALIDATION', `${LEVEL_LABEL[level]}的父级必须是${LEVEL_LABEL[expected]}`);
-    }
-  }
-
-  private assertNotDescendant(regionId: string, parentId: string): void {
-    let cursor: string | null = parentId;
-    const seen = new Set<string>();
-    while (cursor) {
-      if (cursor === regionId) throw new AppError(400, 'VALIDATION', '不能把区域移动到自己的子孙下面');
-      if (seen.has(cursor)) break;
-      seen.add(cursor);
-      cursor = this.getRegion(cursor).parentId;
-    }
-  }
-
-  private assertNoConflict(regionId: string, x: number, y: number, ignore: boolean, selfId?: string): void {
-    if (ignore) return;
-    const rows = this.db.select().from(places).where(eq(places.regionId, regionId)).all();
-    for (const row of rows) {
-      if (row.id === selfId) continue;
-      if (distance({ x, y }, { x: row.x, y: row.y }) < this.options.conflictDistance) {
-        throw new AppError(
-          409,
-          'CONFLICT',
-          `与地点「${row.name}」距离过近（阈值 ${this.options.conflictDistance}）。可设置 ignoreConflict=true 强制写入`,
-        );
-      }
-    }
-  }
-
-  private descendantIds(id: string): string[] {
-    const ids: string[] = [];
-    const walk = (regionId: string) => {
-      ids.push(regionId);
-      for (const child of this.listChildren(regionId)) walk(child.id);
-    };
-    walk(id);
-    return ids;
-  }
-
-  private breadcrumb(region: Region): MapView['breadcrumb'] {
-    const chain = [region];
-    const seen = new Set<string>([region.id]);
-    let current = region;
-    while (current.parentId) {
-      if (seen.has(current.parentId)) break;
-      const parent = this.db.select().from(regions).where(eq(regions.id, current.parentId)).get();
-      if (!parent) break;
-      const parsed = toRegion(parent);
-      seen.add(parsed.id);
-      chain.push(parsed);
-      current = parsed;
-    }
-    return chain.reverse().map((item) => ({ id: item.id, name: item.name, level: item.level }));
-  }
-
-  private deleteRegionRow(id: string): void {
-    const floorRows = this.db.select().from(indoorFloors).where(eq(indoorFloors.regionId, id)).all();
-    for (const floor of floorRows) {
-      this.db.delete(indoorTiles).where(eq(indoorTiles.floorId, floor.id)).run();
-    }
-    this.db.delete(indoorFloors).where(eq(indoorFloors.regionId, id)).run();
-    this.db.delete(places).where(eq(places.regionId, id)).run();
-    this.db.delete(routes).where(eq(routes.regionId, id)).run();
-    this.db.delete(regions).where(eq(regions.id, id)).run();
-  }
-
-  private capture(): SnapshotPayload {
-    return {
-      regions: this.db.select().from(regions).all().map(toRegion),
-      places: this.db.select().from(places).all().map(toPlace),
-      routes: this.db.select().from(routes).all().map(toRoute),
-      floors: this.db.select().from(indoorFloors).all().map(toFloor),
-      tiles: this.db.select().from(indoorTiles).all().map(toTile),
-    };
-  }
-
-  private restore(payload: SnapshotPayload): void {
-    if (!payload || !Array.isArray(payload.regions) || !Array.isArray(payload.places)) {
-      throw new AppError(500, 'INTERNAL', '快照载荷无法恢复');
-    }
-    const run = this.sqlite.transaction(() => {
-      this.db.delete(indoorTiles).run();
-      this.db.delete(indoorFloors).run();
-      this.db.delete(routes).run();
-      this.db.delete(places).run();
-      for (const level of [...LEVELS].reverse()) {
-        this.db.delete(regions).where(eq(regions.level, level)).run();
-      }
-      for (const level of LEVELS) {
-        for (const region of payload.regions.filter((item) => item.level === level)) this.insertRegion(region);
-      }
-      for (const place of payload.places) this.insertPlace(place);
-      for (const route of payload.routes ?? []) this.insertRoute(route);
-      for (const floor of payload.floors ?? []) this.insertFloor(floor);
-      for (const tile of payload.tiles ?? []) this.insertTile(tile);
-    });
-    run();
-  }
-
-  private pruneSnapshots(keepId: string): void {
-    const rows = this.db.select().from(snapshots).orderBy(asc(snapshots.createdAt)).all();
-    let extra = rows.length - this.options.snapshotLimit;
-    if (extra <= 0) return;
-    const ordered = [
-      ...rows.filter((row) => row.reason.startsWith(AUTO_PREFIX)),
-      ...rows.filter((row) => !row.reason.startsWith(AUTO_PREFIX)),
-    ];
-    for (const row of ordered) {
-      if (extra <= 0) break;
-      if (row.id === keepId) continue;
-      this.db.delete(snapshots).where(eq(snapshots.id, row.id)).run();
-      extra -= 1;
-    }
-  }
-
-  private insertRegion(region: Region): void {
-    this.db
-      .insert(regions)
-      .values({
-        id: region.id,
-        parentId: region.parentId,
-        level: region.level,
-        name: region.name,
-        description: region.description,
-        tags: JSON.stringify(region.tags),
-        geometry: JSON.stringify(region.geometry),
-        fill: region.fill,
-        stroke: region.stroke,
-        sortOrder: region.sortOrder,
-        createdAt: region.createdAt,
-        updatedAt: region.updatedAt,
-      })
-      .run();
-  }
-
-  private insertPlace(place: Place): void {
-    this.db
-      .insert(places)
-      .values({
-        ...place,
-        tags: JSON.stringify(place.tags),
-      })
-      .run();
-  }
-
-  private insertRoute(route: Route): void {
-    this.db
-      .insert(routes)
-      .values({
-        id: route.id,
-        regionId: route.regionId,
-        name: route.name,
-        kind: route.kind satisfies RouteKind,
-        geometry: JSON.stringify(route.geometry),
-        width: route.width,
-        style: route.style,
-        createdAt: route.createdAt,
-        updatedAt: route.updatedAt,
-      })
-      .run();
-  }
-
-  private insertFloor(floor: Floor): void {
-    this.db.insert(indoorFloors).values(floor).run();
-  }
-
-  private insertTile(tile: Tile): void {
-    this.db
-      .insert(indoorTiles)
-      .values({ ...tile, tileType: tile.tileType satisfies TileType, meta: JSON.stringify(tile.meta) })
-      .run();
-  }
-
-  private audit(
+  private log(
     actor: Actor,
     action: string,
     entityType: string,
     entityId: string | null,
-    detail: unknown,
-    snapshotId?: string,
+    detail: Record<string, unknown> = {},
+    snapshotId: string | null = null,
   ): void {
     this.db
       .insert(auditLogs)
@@ -1072,10 +202,902 @@ export class WorldService {
         action,
         entityType,
         entityId,
-        detail: JSON.stringify(detail ?? {}),
-        snapshotId: snapshotId ?? null,
+        detail: JSON.stringify(detail),
+        snapshotId,
         createdAt: nowIso(),
       })
       .run();
+  }
+
+  private bumpRevision(mapId: string): void {
+    const row = this.db.select().from(maps).where(eq(maps.id, mapId)).get();
+    if (!row) return;
+    this.db
+      .update(maps)
+      .set({ revision: row.revision + 1, updatedAt: nowIso() })
+      .where(eq(maps.id, mapId))
+      .run();
+  }
+
+  private readLayers(mapId: string): LayerMap {
+    const result = emptyLayers();
+    const rows = this.db.select().from(mapLayers).where(eq(mapLayers.mapId, mapId)).all();
+    for (const row of rows) {
+      if ((LAYER_KEYS as readonly string[]).includes(row.layerKey)) {
+        result[row.layerKey as LayerKey] = parseJson<Record<string, string>>(row.data, {});
+      }
+    }
+    return result;
+  }
+
+  private writeLayer(mapId: string, layerKey: LayerKey, data: Record<string, string>): void {
+    const existing = this.db.select().from(mapLayers).where(eq(mapLayers.mapId, mapId)).all();
+    const match = existing.find((r) => r.layerKey === layerKey);
+    const now = nowIso();
+    const encoded = JSON.stringify(data);
+    if (match) {
+      this.db.update(mapLayers).set({ data: encoded, updatedAt: now }).where(eq(mapLayers.id, match.id)).run();
+    } else {
+      this.db
+        .insert(mapLayers)
+        .values({
+          id: newId(),
+          mapId,
+          layerKey,
+          data: encoded,
+          updatedAt: now,
+        })
+        .run();
+    }
+  }
+
+  private getMapRow(id: string): typeof maps.$inferSelect {
+    const row = this.db.select().from(maps).where(eq(maps.id, id)).get();
+    if (!row) throw new AppError(404, 'NOT_FOUND', `找不到地图: ${id}`);
+    return row;
+  }
+
+  private ensureOverworld(mapId?: string): typeof maps.$inferSelect {
+    if (mapId) {
+      const row = this.getMapRow(mapId);
+      if (row.kind !== 'overworld') throw new AppError(400, 'VALIDATION', `地图 ${mapId} 不是 overworld`);
+      return row;
+    }
+    const row = this.db.select().from(maps).where(eq(maps.kind, 'overworld')).orderBy(asc(maps.createdAt)).get();
+    if (!row) throw new AppError(404, 'NOT_FOUND', '尚未创建顶层点线图 (overworld)');
+    return row;
+  }
+
+  // ---- Overworld ----
+
+  getOverworld(mapId?: string): OverworldView {
+    const row = this.ensureOverworld(mapId);
+    const nodes = this.db.select().from(overworldNodes).where(eq(overworldNodes.mapId, row.id)).all().map(toNode);
+    const edges = this.db.select().from(overworldEdges).where(eq(overworldEdges.mapId, row.id)).all().map(toEdge);
+    return { map: toMapMeta(row), nodes, edges };
+  }
+
+  createOverworld(
+    input: { id?: string; name: string; description?: string; width?: number; height?: number },
+    actor: Actor,
+  ): MapMeta {
+    const id = input.id ? assertMapId(input.id) : 'world_root';
+    const existing = this.db.select().from(maps).where(eq(maps.id, id)).get();
+    if (existing) throw new AppError(409, 'CONFLICT', `地图 ID 已存在: ${id}`);
+    const now = nowIso();
+    const row = {
+      id,
+      kind: 'overworld',
+      name: normalizeName(input.name),
+      description: (input.description ?? '').slice(0, 4000),
+      tags: '[]',
+      parentMapId: null,
+      width: clampCoord(input.width ?? 1000, 200, 10000),
+      height: clampCoord(input.height ?? 700, 200, 10000),
+      tileSize: 16,
+      tilesetId: 'overworld',
+      ambient: 'day',
+      revision: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.db.insert(maps).values(row).run();
+    this.log(actor, 'create', 'map', id, { kind: 'overworld', name: row.name });
+    return toMapMeta(row);
+  }
+
+  upsertNode(
+    input: {
+      id?: string;
+      mapId?: string;
+      name: string;
+      kind?: string;
+      x: number;
+      y: number;
+      icon?: string;
+      color?: string;
+      size?: number;
+      description?: string;
+      tags?: string[];
+      targetMapId?: string | null;
+    },
+    actor: Actor,
+  ): OverworldNode {
+    const ow = this.ensureOverworld(input.mapId);
+    const kind = (input.kind ?? 'city') as NodeKind;
+    if (!(NODE_KINDS as readonly string[]).includes(kind)) {
+      throw new AppError(400, 'VALIDATION', `无效节点类型: ${kind}`);
+    }
+    if (input.targetMapId) this.getMapRow(input.targetMapId);
+    const now = nowIso();
+    const id = input.id ? assertMapId(input.id) : newId();
+    const existing = this.db.select().from(overworldNodes).where(eq(overworldNodes.id, id)).get();
+    const values = {
+      id,
+      mapId: ow.id,
+      name: normalizeName(input.name),
+      kind,
+      x: Number(input.x),
+      y: Number(input.y),
+      icon: (input.icon ?? '●').slice(0, 8),
+      color: assertColor(input.color, '#e0b15a'),
+      size: clampCoord(input.size ?? 12, 4, 40),
+      description: (input.description ?? '').slice(0, 4000),
+      tags: JSON.stringify(normalizeTags(input.tags)),
+      targetMapId: input.targetMapId ?? null,
+      updatedAt: now,
+    };
+    if (existing) {
+      this.db.update(overworldNodes).set(values).where(eq(overworldNodes.id, id)).run();
+      this.log(actor, 'update', 'overworld_node', id, { name: values.name });
+    } else {
+      this.db.insert(overworldNodes).values({ ...values, createdAt: now }).run();
+      this.log(actor, 'create', 'overworld_node', id, { name: values.name });
+    }
+    this.bumpRevision(ow.id);
+    return toNode(this.db.select().from(overworldNodes).where(eq(overworldNodes.id, id)).get()!);
+  }
+
+  deleteNode(id: string, confirm: boolean, actor: Actor): { deleted: string } {
+    if (!confirm) throw new AppError(400, 'CONFIRMATION_REQUIRED', '删除节点需要 confirm=true');
+    const existing = this.db.select().from(overworldNodes).where(eq(overworldNodes.id, id)).get();
+    if (!existing) throw new AppError(404, 'NOT_FOUND', `找不到节点: ${id}`);
+    this.db.delete(overworldNodes).where(eq(overworldNodes.id, id)).run();
+    this.bumpRevision(existing.mapId);
+    this.log(actor, 'delete', 'overworld_node', id, { name: existing.name });
+    return { deleted: id };
+  }
+
+  upsertEdge(
+    input: {
+      id?: string;
+      mapId?: string;
+      fromNodeId: string;
+      toNodeId: string;
+      name?: string;
+      kind?: string;
+      waypoints?: Point[];
+      bidirectional?: boolean;
+      color?: string | null;
+      description?: string;
+    },
+    actor: Actor,
+  ): OverworldEdge {
+    const ow = this.ensureOverworld(input.mapId);
+    const kind = (input.kind ?? 'road') as EdgeKind;
+    if (!(EDGE_KINDS as readonly string[]).includes(kind)) {
+      throw new AppError(400, 'VALIDATION', `无效连线类型: ${kind}`);
+    }
+    const from = this.db.select().from(overworldNodes).where(eq(overworldNodes.id, input.fromNodeId)).get();
+    const to = this.db.select().from(overworldNodes).where(eq(overworldNodes.id, input.toNodeId)).get();
+    if (!from || !to) throw new AppError(404, 'NOT_FOUND', '起点或终点节点不存在');
+    const id = input.id ? assertMapId(input.id) : newId();
+    const now = nowIso();
+    const existing = this.db.select().from(overworldEdges).where(eq(overworldEdges.id, id)).get();
+    const values = {
+      id,
+      mapId: ow.id,
+      fromNodeId: input.fromNodeId,
+      toNodeId: input.toNodeId,
+      name: (input.name ?? '').slice(0, 80),
+      kind,
+      waypoints: JSON.stringify(input.waypoints ?? []),
+      bidirectional: input.bidirectional === false ? 0 : 1,
+      color: input.color ? assertColor(input.color, '#d8b46a') : null,
+      description: (input.description ?? '').slice(0, 4000),
+      updatedAt: now,
+    };
+    if (existing) {
+      this.db.update(overworldEdges).set(values).where(eq(overworldEdges.id, id)).run();
+      this.log(actor, 'update', 'overworld_edge', id, { name: values.name });
+    } else {
+      this.db.insert(overworldEdges).values({ ...values, createdAt: now }).run();
+      this.log(actor, 'create', 'overworld_edge', id, { name: values.name });
+    }
+    this.bumpRevision(ow.id);
+    return toEdge(this.db.select().from(overworldEdges).where(eq(overworldEdges.id, id)).get()!);
+  }
+
+  deleteEdge(id: string, confirm: boolean, actor: Actor): { deleted: string } {
+    if (!confirm) throw new AppError(400, 'CONFIRMATION_REQUIRED', '删除连线需要 confirm=true');
+    const existing = this.db.select().from(overworldEdges).where(eq(overworldEdges.id, id)).get();
+    if (!existing) throw new AppError(404, 'NOT_FOUND', `找不到连线: ${id}`);
+    this.db.delete(overworldEdges).where(eq(overworldEdges.id, id)).run();
+    this.bumpRevision(existing.mapId);
+    this.log(actor, 'delete', 'overworld_edge', id, { name: existing.name });
+    return { deleted: id };
+  }
+
+  // ---- Tilemap Scenes ----
+
+  listMaps(): MapMeta[] {
+    return this.db.select().from(maps).orderBy(asc(maps.kind), asc(maps.name)).all().map(toMapMeta);
+  }
+
+  getTree(): MapTreeNode[] {
+    const allMaps = this.db.select().from(maps).all();
+    const allPortals = this.db.select().from(portals).all();
+    const portalCount = new Map<string, number>();
+    for (const p of allPortals) {
+      portalCount.set(p.sourceMapId, (portalCount.get(p.sourceMapId) ?? 0) + 1);
+    }
+    const byId = new Map<string, MapTreeNode>();
+    for (const m of allMaps) {
+      byId.set(m.id, {
+        id: m.id,
+        name: m.name,
+        kind: m.kind as MapKind,
+        parentMapId: m.parentMapId,
+        width: m.width,
+        height: m.height,
+        portalCount: portalCount.get(m.id) ?? 0,
+        children: [],
+      });
+    }
+    const roots: MapTreeNode[] = [];
+    for (const node of byId.values()) {
+      if (node.parentMapId && byId.has(node.parentMapId) && node.parentMapId !== node.id) {
+        byId.get(node.parentMapId)!.children.push(node);
+      } else {
+        roots.push(node);
+      }
+    }
+    return roots;
+  }
+
+  private buildBreadcrumb(mapId: string): { id: string; name: string; kind: MapKind }[] {
+    const trail: { id: string; name: string; kind: MapKind }[] = [];
+    const seen = new Set<string>();
+    let cur: string | null = mapId;
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const row = this.db.select().from(maps).where(eq(maps.id, cur)).get();
+      if (!row) break;
+      trail.unshift({ id: row.id, name: row.name, kind: row.kind as MapKind });
+      cur = row.parentMapId;
+    }
+    return trail;
+  }
+
+  getScene(mapId: string): MapScene {
+    const row = this.getMapRow(mapId);
+    if (row.kind !== 'tilemap') {
+      throw new AppError(400, 'VALIDATION', `地图 ${mapId} 是 ${row.kind}，请使用 overworld 接口`);
+    }
+    const layers = this.readLayers(mapId);
+    const mapPortals = this.db.select().from(portals).where(eq(portals.sourceMapId, mapId)).all().map(toPortal);
+    return {
+      map: toMapMeta(row),
+      breadcrumb: this.buildBreadcrumb(mapId),
+      layers,
+      portals: mapPortals,
+    };
+  }
+
+  createScene(
+    input: {
+      id?: string;
+      name: string;
+      description?: string;
+      tags?: string[];
+      parentMapId?: string | null;
+      width?: number;
+      height?: number;
+      tileSize?: number;
+      tilesetId?: string;
+      ambient?: string;
+      baseTile?: string;
+    },
+    actor: Actor,
+  ): MapMeta {
+    const id = input.id ? assertMapId(input.id) : newId();
+    if (this.db.select().from(maps).where(eq(maps.id, id)).get()) {
+      throw new AppError(409, 'CONFLICT', `地图 ID 已存在: ${id}`);
+    }
+    if (input.parentMapId) this.getMapRow(input.parentMapId);
+    const width = clampCoord(input.width ?? 24, 4, 128);
+    const height = clampCoord(input.height ?? 18, 4, 128);
+    const now = nowIso();
+    const row = {
+      id,
+      kind: 'tilemap',
+      name: normalizeName(input.name),
+      description: (input.description ?? '').slice(0, 4000),
+      tags: JSON.stringify(normalizeTags(input.tags)),
+      parentMapId: input.parentMapId ?? null,
+      width,
+      height,
+      tileSize: clampCoord(input.tileSize ?? 16, 8, 64),
+      tilesetId: (input.tilesetId ?? 'old-procedural-16').slice(0, 64),
+      ambient: (input.ambient ?? 'day').slice(0, 32),
+      revision: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.db.insert(maps).values(row).run();
+    if (input.baseTile) {
+      const base = normalizeTileType(input.baseTile);
+      if (!base) throw new AppError(400, 'VALIDATION', `未知瓦片类型: ${input.baseTile}`);
+      const ground: Record<string, string> = {};
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          ground[tileKey(x, y)] = base;
+        }
+      }
+      this.writeLayer(id, 'ground', ground);
+    }
+    this.log(actor, 'create', 'map', id, { kind: 'tilemap', name: row.name, width, height });
+    return toMapMeta(row);
+  }
+
+  updateScene(
+    mapId: string,
+    input: {
+      name?: string;
+      description?: string;
+      tags?: string[];
+      parentMapId?: string | null;
+      ambient?: string;
+      tilesetId?: string;
+    },
+    actor: Actor,
+  ): MapMeta {
+    const row = this.getMapRow(mapId);
+    if (input.parentMapId) {
+      if (input.parentMapId === mapId) throw new AppError(400, 'VALIDATION', 'parentMapId 不能指向自己');
+      this.getMapRow(input.parentMapId);
+    }
+    this.db
+      .update(maps)
+      .set({
+        name: input.name !== undefined ? normalizeName(input.name) : row.name,
+        description: input.description !== undefined ? input.description.slice(0, 4000) : row.description,
+        tags: input.tags !== undefined ? JSON.stringify(normalizeTags(input.tags)) : row.tags,
+        parentMapId: input.parentMapId !== undefined ? input.parentMapId : row.parentMapId,
+        ambient: input.ambient !== undefined ? input.ambient.slice(0, 32) : row.ambient,
+        tilesetId: input.tilesetId !== undefined ? input.tilesetId.slice(0, 64) : row.tilesetId,
+        revision: row.revision + 1,
+        updatedAt: nowIso(),
+      })
+      .where(eq(maps.id, mapId))
+      .run();
+    this.log(actor, 'update', 'map', mapId, { fields: Object.keys(input) });
+    return toMapMeta(this.getMapRow(mapId));
+  }
+
+  deleteScene(mapId: string, confirm: boolean, actor: Actor): { deleted: string; snapshotId: string } {
+    if (!confirm) throw new AppError(400, 'CONFIRMATION_REQUIRED', '删除地图需要 confirm=true');
+    const row = this.getMapRow(mapId);
+    const snap = this.createSnapshot(`删除前自动备份：${row.name}`, 'auto:before_delete', actor);
+    this.db.delete(maps).where(eq(maps.id, mapId)).run();
+    this.log(actor, 'delete', 'map', mapId, { name: row.name }, snap.id);
+    return { deleted: mapId, snapshotId: snap.id };
+  }
+
+  // ---- Batch Paint Ops ----
+
+  paintOps(mapId: string, ops: PaintOp[], actor: Actor): { applied: number; revision: number } {
+    const row = this.getMapRow(mapId);
+    if (row.kind !== 'tilemap') throw new AppError(400, 'VALIDATION', '只能对 tilemap 执行绘图原语');
+    const layers = this.readLayers(mapId);
+    const dirtyLayers = new Set<LayerKey>();
+    const inBounds = (x: number, y: number) => x >= 0 && y >= 0 && x < row.width && y < row.height;
+
+    const put = (layer: LayerKey, x: number, y: number, rawTile: string) => {
+      if (!inBounds(x, y)) return;
+      const tile = normalizeTileType(rawTile);
+      if (!tile) throw new AppError(400, 'VALIDATION', `未知瓦片类型: ${rawTile}`);
+      const k = tileKey(x, y);
+      if (tile === 'void') {
+        delete layers[layer][k];
+      } else {
+        layers[layer][k] = tile;
+      }
+      dirtyLayers.add(layer);
+    };
+
+    const erase = (layer: LayerKey, x: number, y: number) => {
+      if (!inBounds(x, y)) return;
+      delete layers[layer][tileKey(x, y)];
+      dirtyLayers.add(layer);
+    };
+
+    const tx = this.sqlite.transaction(() => {
+      for (const op of ops) {
+        const layer = assertLayer(op.layer);
+        if (op.op === 'fill_rect') {
+          for (let y = op.y; y < op.y + op.height; y++) {
+            for (let x = op.x; x < op.x + op.width; x++) {
+              put(layer, x, y, op.tile);
+            }
+          }
+        } else if (op.op === 'stroke_rect') {
+          const x2 = op.x + op.width - 1;
+          const y2 = op.y + op.height - 1;
+          for (let x = op.x; x <= x2; x++) {
+            put(layer, x, op.y, op.tile);
+            put(layer, x, y2, op.tile);
+          }
+          for (let y = op.y; y <= y2; y++) {
+            put(layer, op.x, y, op.tile);
+            put(layer, x2, y, op.tile);
+          }
+        } else if (op.op === 'draw_line') {
+          const steps = Math.max(Math.abs(op.x2 - op.x1), Math.abs(op.y2 - op.y1), 1);
+          const brush = Math.max(1, Math.min(8, op.width ?? 1));
+          const half = Math.floor(brush / 2);
+          for (let i = 0; i <= steps; i++) {
+            const cx = Math.round(op.x1 + ((op.x2 - op.x1) * i) / steps);
+            const cy = Math.round(op.y1 + ((op.y2 - op.y1) * i) / steps);
+            for (let dy = -half; dy < brush - half; dy++) {
+              for (let dx = -half; dx < brush - half; dx++) {
+                put(layer, cx + dx, cy + dy, op.tile);
+              }
+            }
+          }
+        } else if (op.op === 'set_tiles') {
+          for (const t of op.tiles) {
+            put(layer, t.x, t.y, t.tile);
+          }
+        } else if (op.op === 'clear_rect') {
+          for (let y = op.y; y < op.y + op.height; y++) {
+            for (let x = op.x; x < op.x + op.width; x++) {
+              erase(layer, x, y);
+            }
+          }
+        }
+      }
+      for (const l of dirtyLayers) {
+        this.writeLayer(mapId, l, layers[l]);
+      }
+      this.bumpRevision(mapId);
+    });
+    tx();
+    this.log(actor, 'paint', 'map', mapId, { ops: ops.length, layers: [...dirtyLayers] });
+    return { applied: ops.length, revision: this.getMapRow(mapId).revision };
+  }
+
+  setTilePatch(
+    mapId: string,
+    layer: LayerKey,
+    tiles: { x: number; y: number; tile: string }[],
+    actor: Actor,
+  ): { applied: number; revision: number } {
+    return this.paintOps(mapId, [{ op: 'set_tiles', layer, tiles }], actor);
+  }
+
+  // ---- Portals ----
+
+  upsertPortal(
+    input: {
+      id?: string;
+      sourceMapId: string;
+      x: number;
+      y: number;
+      width?: number;
+      height?: number;
+      kind?: string;
+      label?: string;
+      targetMapId?: string | null;
+      targetX?: number;
+      targetY?: number;
+      createReturnPortal?: boolean;
+      returnLabel?: string;
+    },
+    actor: Actor,
+  ): { portal: Portal; returnPortal: Portal | null } {
+    const src = this.getMapRow(input.sourceMapId);
+    const kind = (input.kind ?? 'door') as PortalKind;
+    if (!(PORTAL_KINDS as readonly string[]).includes(kind)) {
+      throw new AppError(400, 'VALIDATION', `无效门类型: ${kind}`);
+    }
+    if (input.targetMapId) this.getMapRow(input.targetMapId);
+    const id = input.id ? assertMapId(input.id) : newId();
+    const now = nowIso();
+    const existing = this.db.select().from(portals).where(eq(portals.id, id)).get();
+    const values = {
+      id,
+      sourceMapId: src.id,
+      x: Math.round(input.x),
+      y: Math.round(input.y),
+      width: clampCoord(input.width ?? 1, 1, 8),
+      height: clampCoord(input.height ?? 1, 1, 8),
+      kind,
+      label: (input.label ?? '').slice(0, 80),
+      targetMapId: input.targetMapId ?? null,
+      targetX: Math.round(input.targetX ?? 0),
+      targetY: Math.round(input.targetY ?? 0),
+      updatedAt: now,
+    };
+    if (existing) {
+      this.db.update(portals).set(values).where(eq(portals.id, id)).run();
+      this.log(actor, 'update', 'portal', id, { sourceMapId: src.id, targetMapId: values.targetMapId });
+    } else {
+      this.db.insert(portals).values({ ...values, createdAt: now }).run();
+      this.log(actor, 'create', 'portal', id, { sourceMapId: src.id, targetMapId: values.targetMapId });
+    }
+    this.bumpRevision(src.id);
+
+    let returnPortal: Portal | null = null;
+    if (input.createReturnPortal && input.targetMapId) {
+      const target = this.getMapRow(input.targetMapId);
+      const existingReturn = this.db
+        .select()
+        .from(portals)
+        .where(eq(portals.sourceMapId, target.id))
+        .all()
+        .find(
+          (p) =>
+            p.targetMapId === src.id &&
+            Math.abs(p.x - values.targetX) <= 1 &&
+            Math.abs(p.y - values.targetY) <= 1,
+        );
+      if (!existingReturn) {
+        const retKind: PortalKind =
+          kind === 'stairs_up' ? 'stairs_down' : kind === 'stairs_down' ? 'stairs_up' : 'door';
+        const retId = newId();
+        const retValues = {
+          id: retId,
+          sourceMapId: target.id,
+          x: values.targetX,
+          y: values.targetY,
+          width: 1,
+          height: 1,
+          kind: retKind,
+          label: (input.returnLabel ?? `返回${src.name}`).slice(0, 80),
+          targetMapId: src.id,
+          targetX: values.x,
+          targetY: values.y,
+          createdAt: now,
+          updatedAt: now,
+        };
+        this.db.insert(portals).values(retValues).run();
+        this.bumpRevision(target.id);
+        this.log(actor, 'create', 'portal', retId, { autoReturn: true, sourceMapId: target.id, targetMapId: src.id });
+        returnPortal = toPortal(retValues);
+      } else {
+        returnPortal = toPortal(existingReturn);
+      }
+    }
+
+    return {
+      portal: toPortal(this.db.select().from(portals).where(eq(portals.id, id)).get()!),
+      returnPortal,
+    };
+  }
+
+  deletePortal(id: string, confirm: boolean, actor: Actor): { deleted: string } {
+    if (!confirm) throw new AppError(400, 'CONFIRMATION_REQUIRED', '删除门需要 confirm=true');
+    const existing = this.db.select().from(portals).where(eq(portals.id, id)).get();
+    if (!existing) throw new AppError(404, 'NOT_FOUND', `找不到门: ${id}`);
+    this.db.delete(portals).where(eq(portals.id, id)).run();
+    this.bumpRevision(existing.sourceMapId);
+    this.log(actor, 'delete', 'portal', id, { label: existing.label });
+    return { deleted: id };
+  }
+
+  // ---- Validate ----
+
+  validate(mapId?: string): ValidationReport {
+    const issues: ValidationIssue[] = [];
+    const allMaps = this.db.select().from(maps).all();
+    const mapById = new Map(allMaps.map((m) => [m.id, m]));
+    const allPortals = this.db.select().from(portals).all();
+    const allNodes = this.db.select().from(overworldNodes).all();
+    const targetMaps = mapId ? [this.getMapRow(mapId)] : allMaps;
+
+    for (const m of targetMaps) {
+      if (m.kind === 'overworld') {
+        const nodes = allNodes.filter((n) => n.mapId === m.id);
+        for (const n of nodes) {
+          if (n.targetMapId && !mapById.has(n.targetMapId)) {
+            issues.push({
+              severity: 'error',
+              code: 'BROKEN_NODE_TARGET',
+              mapId: m.id,
+              entityId: n.id,
+              message: `节点「${n.name}」指向不存在的地图 ${n.targetMapId}`,
+            });
+          }
+        }
+        continue;
+      }
+
+      const layers = this.readLayers(m.id);
+      for (const layerKey of LAYER_KEYS) {
+        const data = layers[layerKey];
+        for (const [k, tile] of Object.entries(data)) {
+          const pt = parseTileKey(k);
+          if (!pt || pt.x < 0 || pt.y < 0 || pt.x >= m.width || pt.y >= m.height) {
+            issues.push({
+              severity: 'error',
+              code: 'TILE_OUT_OF_BOUNDS',
+              mapId: m.id,
+              message: `图层 ${layerKey} 存在越界瓦片 (${k})`,
+            });
+          }
+          if (!isTileType(tile)) {
+            issues.push({
+              severity: 'error',
+              code: 'UNKNOWN_TILE',
+              mapId: m.id,
+              message: `图层 ${layerKey} (${k}) 使用了未知瓦片 "${tile}"`,
+            });
+          }
+        }
+      }
+
+      if (Object.keys(layers.ground).length < m.width * m.height * 0.5) {
+        issues.push({
+          severity: 'warning',
+          code: 'SPARSE_GROUND',
+          mapId: m.id,
+          message: `地图「${m.name}」ground 层填充率低于 50%`,
+        });
+      }
+
+      const srcPortals = allPortals.filter((p) => p.sourceMapId === m.id);
+      for (const p of srcPortals) {
+        if (p.x < 0 || p.y < 0 || p.x >= m.width || p.y >= m.height) {
+          issues.push({
+            severity: 'error',
+            code: 'PORTAL_OUT_OF_BOUNDS',
+            mapId: m.id,
+            entityId: p.id,
+            message: `门「${p.label || p.id}」坐标 (${p.x},${p.y}) 越界`,
+          });
+        }
+        if (!p.targetMapId) {
+          issues.push({
+            severity: 'warning',
+            code: 'UNLINKED_PORTAL',
+            mapId: m.id,
+            entityId: p.id,
+            message: `门「${p.label || p.id}」尚未绑定目标地图`,
+          });
+          continue;
+        }
+        const target = mapById.get(p.targetMapId);
+        if (!target) {
+          issues.push({
+            severity: 'error',
+            code: 'BROKEN_PORTAL_TARGET',
+            mapId: m.id,
+            entityId: p.id,
+            message: `门「${p.label || p.id}」指向不存在的地图 ${p.targetMapId}`,
+          });
+          continue;
+        }
+        if (target.kind === 'tilemap') {
+          const tLayers = this.readLayers(target.id);
+          const tk = tileKey(p.targetX, p.targetY);
+          const objTile = tLayers.object[tk];
+          if (objTile && !isWalkableTile(objTile)) {
+            issues.push({
+              severity: 'error',
+              code: 'PORTAL_BLOCKED_DEST',
+              mapId: m.id,
+              entityId: p.id,
+              message: `门「${p.label || p.id}」落点 (${target.name} ${p.targetX},${p.targetY}) 被 ${objTile} 阻挡`,
+            });
+          }
+          const hasBack = allPortals.some((rp) => rp.sourceMapId === target.id && rp.targetMapId === m.id);
+          if (!hasBack) {
+            issues.push({
+              severity: 'warning',
+              code: 'ONE_WAY_PORTAL',
+              mapId: m.id,
+              entityId: p.id,
+              message: `门「${p.label || p.id}」从「${m.name}」通往「${target.name}」，但目标地图没有返回门`,
+            });
+          }
+        }
+      }
+    }
+
+    if (!mapId) {
+      const reachable = new Set<string>();
+      const queue: string[] = [];
+      for (const m of allMaps) {
+        if (m.kind === 'overworld') {
+          reachable.add(m.id);
+          queue.push(m.id);
+        }
+      }
+      for (const n of allNodes) {
+        if (n.targetMapId && !reachable.has(n.targetMapId)) {
+          reachable.add(n.targetMapId);
+          queue.push(n.targetMapId);
+        }
+      }
+      while (queue.length) {
+        const cur = queue.shift()!;
+        for (const p of allPortals) {
+          if (p.sourceMapId === cur && p.targetMapId && !reachable.has(p.targetMapId)) {
+            reachable.add(p.targetMapId);
+            queue.push(p.targetMapId);
+          }
+        }
+      }
+      for (const m of allMaps) {
+        if (!reachable.has(m.id)) {
+          issues.push({
+            severity: 'warning',
+            code: 'ORPHAN_MAP',
+            mapId: m.id,
+            message: `地图「${m.name}」无法从顶层点线图通过节点或门到达`,
+          });
+        }
+      }
+    }
+
+    const errors = issues.filter((i) => i.severity === 'error').length;
+    const warnings = issues.filter((i) => i.severity === 'warning').length;
+    return { ok: errors === 0, errors, warnings, issues };
+  }
+
+  // ---- Search ----
+
+  search(query: string): { maps: MapMeta[]; nodes: OverworldNode[]; portals: Portal[] } {
+    const q = query.trim().toLowerCase();
+    if (!q) return { maps: [], nodes: [], portals: [] };
+    const matchedMaps = this.db
+      .select()
+      .from(maps)
+      .all()
+      .filter((m) => m.name.toLowerCase().includes(q) || m.description.toLowerCase().includes(q) || m.tags.toLowerCase().includes(q))
+      .map(toMapMeta);
+    const matchedNodes = this.db
+      .select()
+      .from(overworldNodes)
+      .all()
+      .filter((n) => n.name.toLowerCase().includes(q) || n.description.toLowerCase().includes(q) || n.tags.toLowerCase().includes(q))
+      .map(toNode);
+    const matchedPortals = this.db
+      .select()
+      .from(portals)
+      .all()
+      .filter((p) => p.label.toLowerCase().includes(q))
+      .map(toPortal);
+    return { maps: matchedMaps, nodes: matchedNodes, portals: matchedPortals };
+  }
+
+  // ---- Snapshots & Audit ----
+
+  private capturePayload(): SnapshotPayload {
+    return {
+      version: 4,
+      maps: this.db.select().from(maps).all(),
+      overworldNodes: this.db.select().from(overworldNodes).all(),
+      overworldEdges: this.db.select().from(overworldEdges).all(),
+      mapLayers: this.db.select().from(mapLayers).all(),
+      portals: this.db.select().from(portals).all(),
+    };
+  }
+
+  private pruneSnapshots(keepId: string): void {
+    const all = this.db.select().from(snapshots).orderBy(asc(snapshots.createdAt)).all();
+    while (all.length > this.snapshotLimit) {
+      const idx = all.findIndex((s) => s.id !== keepId && s.reason.startsWith('auto:'));
+      const drop = idx >= 0 ? all.splice(idx, 1)[0] : all.find((s) => s.id !== keepId);
+      if (!drop) break;
+      this.db.delete(snapshots).where(eq(snapshots.id, drop.id)).run();
+    }
+  }
+
+  createSnapshot(label: string, reason = 'manual', actor: Actor): SnapshotMeta {
+    const id = newId();
+    const row = {
+      id,
+      label: label.trim().slice(0, 120) || '未命名快照',
+      reason,
+      actorKeyId: actor.keyId,
+      payload: JSON.stringify(this.capturePayload()),
+      createdAt: nowIso(),
+    };
+    this.db.insert(snapshots).values(row).run();
+    this.pruneSnapshots(id);
+    if (reason === 'manual') this.log(actor, 'snapshot', 'snapshot', id, { label: row.label }, id);
+    return toSnapshotMeta(row);
+  }
+
+  listSnapshots(): SnapshotMeta[] {
+    return this.db.select().from(snapshots).orderBy(desc(snapshots.createdAt)).all().map(toSnapshotMeta);
+  }
+
+  getSnapshot(id: string): SnapshotMeta & { counts: Record<string, number> } {
+    const row = this.db.select().from(snapshots).where(eq(snapshots.id, id)).get();
+    if (!row) throw new AppError(404, 'NOT_FOUND', '快照不存在');
+    const payload = parseJson<SnapshotPayload>(row.payload, {
+      version: 4,
+      maps: [],
+      overworldNodes: [],
+      overworldEdges: [],
+      mapLayers: [],
+      portals: [],
+    });
+    return {
+      ...toSnapshotMeta(row),
+      counts: {
+        maps: payload.maps.length,
+        nodes: payload.overworldNodes.length,
+        edges: payload.overworldEdges.length,
+        layers: payload.mapLayers.length,
+        portals: payload.portals.length,
+      },
+    };
+  }
+
+  rollbackSnapshot(id: string, confirm: boolean, actor: Actor): { restored: string; backupSnapshotId: string } {
+    if (!hasScope(actor, 'admin')) throw new AppError(403, 'FORBIDDEN', '回滚需要 admin 权限');
+    if (!confirm) throw new AppError(400, 'CONFIRMATION_REQUIRED', '回滚需要 confirm=true');
+    const row = this.db.select().from(snapshots).where(eq(snapshots.id, id)).get();
+    if (!row) throw new AppError(404, 'NOT_FOUND', '快照不存在');
+    const payload = parseJson<SnapshotPayload>(row.payload, null as unknown as SnapshotPayload);
+    if (!payload || !Array.isArray(payload.maps)) {
+      throw new AppError(400, 'VALIDATION', '快照载荷格式无效');
+    }
+    const backup = this.createSnapshot(`回滚前自动备份：${row.label}`, 'auto:before_rollback', actor);
+    const tx = this.sqlite.transaction(() => {
+      this.sqlite.pragma('foreign_keys = OFF');
+      try {
+        this.db.delete(portals).run();
+        this.db.delete(mapLayers).run();
+        this.db.delete(overworldEdges).run();
+        this.db.delete(overworldNodes).run();
+        this.db.delete(maps).run();
+        if (payload.maps.length) this.db.insert(maps).values(payload.maps).run();
+        if (payload.overworldNodes.length) this.db.insert(overworldNodes).values(payload.overworldNodes).run();
+        if (payload.overworldEdges.length) this.db.insert(overworldEdges).values(payload.overworldEdges).run();
+        if (payload.mapLayers.length) this.db.insert(mapLayers).values(payload.mapLayers).run();
+        if (payload.portals.length) this.db.insert(portals).values(payload.portals).run();
+      } finally {
+        this.sqlite.pragma('foreign_keys = ON');
+      }
+    });
+    tx();
+    this.log(actor, 'rollback', 'snapshot', id, { backupSnapshotId: backup.id }, backup.id);
+    return { restored: id, backupSnapshotId: backup.id };
+  }
+
+  listLogs(limit = 100): AuditLog[] {
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    return this.db
+      .select()
+      .from(auditLogs)
+      .orderBy(desc(auditLogs.createdAt))
+      .limit(safeLimit)
+      .all()
+      .map((r) => ({
+        id: r.id,
+        actorKeyId: r.actorKeyId,
+        actorName: r.actorName,
+        action: r.action,
+        entityType: r.entityType,
+        entityId: r.entityId,
+        detail: parseJson<Record<string, unknown>>(r.detail, {}),
+        snapshotId: r.snapshotId,
+        createdAt: r.createdAt,
+      }));
   }
 }

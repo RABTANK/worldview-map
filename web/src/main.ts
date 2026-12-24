@@ -1,879 +1,794 @@
 import './style.css';
 import { fitCamera, screenToWorld, worldToScreen, type Camera } from '../../src/shared/camera.js';
-import { distance, pointInPolygon, polygonBounds, translatePolygon, vertexAverage, type Point, type Polygon } from '../../src/shared/geom.js';
-import { LEVEL_LABEL } from '../../src/shared/levels.js';
-import { TILE_COLORS, TILE_LABEL, TILE_TYPES, type TileType } from '../../src/shared/tiles.js';
-import type { MapView, Place, Region, RouteKind, Scope } from '../../src/shared/types.js';
+import { TILE_DEFS, TILE_TYPES, tileKey, type TileType } from '../../src/shared/tiles.js';
+import {
+  LAYER_KEYS,
+  type EdgeKind,
+  type LayerKey,
+  type MapScene,
+  type MapTreeNode,
+  type OverworldNode,
+  type OverworldView,
+  type Portal,
+  type Scope,
+} from '../../src/shared/types.js';
 import { Api, ApiError } from './api.js';
-import { MapGl } from './gl.js';
-
-type Selection =
-  | { type: 'region'; id: string }
-  | { type: 'place'; id: string }
-  | { type: 'tile'; x: number; y: number }
-  | null;
-
-type Drag =
-  | { kind: 'pan'; x: number; y: number; moved: boolean; selectOnClick: boolean }
-  | { kind: 'place'; id: string; originX: number; originY: number; start: Point; moved: boolean }
-  | { kind: 'region'; id: string; origin: Polygon; start: Point; moved: boolean }
-  | { kind: 'vertex'; id: string; index: number; origin: Polygon; start: Point; moved: boolean };
-
-const ROUTE_STYLE: Record<RouteKind, { color: string; width: number }> = {
-  road: { color: '#e1b766', width: 8 },
-  trail: { color: '#c18d57', width: 5 },
-  sea: { color: '#76bdd0', width: 10 },
-  custom: { color: '#d88b78', width: 6 },
-};
+import { getTileSprite } from './pixel-sprites.js';
 
 const KEY_STORAGE = 'worldview-map-api-key';
 
-const glCanvas = document.querySelector<HTMLCanvasElement>('#gl')!;
-const labelCanvas = document.querySelector<HTMLCanvasElement>('#labels')!;
+const EDGE_COLORS: Record<EdgeKind, { color: string; dash: number[]; width: number }> = {
+  road: { color: '#e0b15a', dash: [], width: 3 },
+  sea: { color: '#6cb8d6', dash: [8, 6], width: 2.5 },
+  trail: { color: '#b58d63', dash: [4, 4], width: 2 },
+  rail: { color: '#c4c7d6', dash: [10, 3], width: 2.5 },
+  portal: { color: '#b885f2', dash: [3, 5], width: 2 },
+};
+
+const canvas = document.querySelector<HTMLCanvasElement>('#map-canvas')!;
+const ctx = canvas.getContext('2d')!;
 const hint = document.querySelector<HTMLParagraphElement>('#hint')!;
 const crumbs = document.querySelector<HTMLElement>('#crumbs')!;
 const who = document.querySelector<HTMLElement>('#who')!;
-const childrenBox = document.querySelector<HTMLElement>('#children')!;
-const placesBox = document.querySelector<HTMLElement>('#places')!;
-const currentForm = document.querySelector<HTMLFormElement>('#current-form')!;
-const editor = document.querySelector<HTMLFormElement>('#editor')!;
-const palette = document.querySelector<HTMLElement>('#palette')!;
-const floorsBox = document.querySelector<HTMLElement>('#floors')!;
-const indoorSection = document.querySelector<HTMLElement>('#indoor-section')!;
+const sceneInfo = document.querySelector<HTMLElement>('#scene-info')!;
+const inspector = document.querySelector<HTMLElement>('#inspector')!;
+const paletteSection = document.querySelector<HTMLElement>('#palette-section')!;
+const layerTabs = document.querySelector<HTMLElement>('#layer-tabs')!;
+const paletteEl = document.querySelector<HTMLElement>('#palette')!;
+const treeEl = document.querySelector<HTMLElement>('#tree')!;
 const statusEl = document.querySelector<HTMLElement>('#status')!;
-const dialog = document.querySelector<HTMLDialogElement>('#key-dialog')!;
+
+const keyDialog = document.querySelector<HTMLDialogElement>('#key-dialog')!;
 const keyInput = document.querySelector<HTMLInputElement>('#key-input')!;
+const promptDialog = document.querySelector<HTMLDialogElement>('#prompt-dialog')!;
+const promptContent = document.querySelector<HTMLElement>('#prompt-content')!;
 
 const api = new Api(() => sessionStorage.getItem(KEY_STORAGE) ?? '');
-let renderer: MapGl | null = null;
-try {
-  renderer = new MapGl(glCanvas);
-} catch (error) {
-  hint.textContent = error instanceof Error ? error.message : 'WebGL 初始化失败';
-}
 
-let regionId: string | null = null;
-let floorId: string | null = null;
-let view: MapView | null = null;
-let camera: Camera = { x: 500, y: 500, zoom: 0.6 };
-let selection: Selection = null;
-let hovered: Selection = null;
-let selectedVertex: { regionId: string; index: number } | null = null;
-let formDirty = false;
-let geometrySaving = false;
-let drag: Drag | null = null;
-let preview: { kind: 'place'; id: string; x: number; y: number } | { kind: 'region'; id: string; geometry: Polygon } | null = null;
-let gridVisible = true;
-let spacePanning = false;
 let scopes: Scope[] = [];
+let mode: 'overworld' | 'tilemap' = 'overworld';
+let overworld: OverworldView | null = null;
+let scene: MapScene | null = null;
+let treeData: MapTreeNode[] = [];
+const backStack: { mode: 'overworld' | 'tilemap'; mapId: string | null }[] = [];
+
+let camera: Camera = { x: 500, y: 350, zoom: 0.9 };
+let gridVisible = true;
+
+let selectedNodeId: string | null = null;
+let selectedTile: { x: number; y: number } | null = null;
+let hoveredNodeId: string | null = null;
+let hoveredTile: { x: number; y: number } | null = null;
+let hoveredPortal: Portal | null = null;
+
+let activeLayer: LayerKey = 'object';
+let activeBrush: TileType | null = null;
+
+let dragging: { type: 'pan' | 'node'; startX: number; startY: number; nodeId?: string; moved: boolean } | null = null;
 
 function canWrite(): boolean {
   return scopes.includes('write') || scopes.includes('admin');
 }
 
-function setStatus(message: string, error = false): void {
-  statusEl.textContent = message;
+function setStatus(msg: string, error = false): void {
+  statusEl.textContent = msg;
   statusEl.classList.toggle('error', error);
 }
 
 function esc(value: string): string {
-  return value.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] ?? char);
-}
-
-function resize(): void {
-  const rect = glCanvas.parentElement!.getBoundingClientRect();
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  for (const canvas of [glCanvas, labelCanvas]) {
-    canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-    canvas.height = Math.max(1, Math.floor(rect.height * dpr));
-  }
-  draw();
+  return value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] ?? c);
 }
 
 function viewSize(): { width: number; height: number } {
-  const rect = glCanvas.getBoundingClientRect();
+  const rect = canvas.getBoundingClientRect();
   return { width: rect.width, height: rect.height };
 }
 
-function indoor(): boolean {
-  return view?.region?.level === 'building';
-}
-
-function childGeometry(region: Region): Polygon {
-  if (preview?.kind === 'region' && preview.id === region.id) return preview.geometry;
-  return region.geometry;
-}
-
-function placePoint(place: Place): Point {
-  if (preview?.kind === 'place' && preview.id === place.id) return { x: preview.x, y: preview.y };
-  return { x: place.x, y: place.y };
+function resize(): void {
+  const rect = canvas.parentElement!.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+  canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+  draw();
 }
 
 function fit(): void {
   const { width, height } = viewSize();
-  if (!view || width < 2 || height < 2) return;
-  if (indoor()) {
-    const floor = view.indoor?.activeFloor;
-    if (!floor) return;
-    camera = fitCamera({ minX: 0, minY: 0, maxX: floor.width, maxY: floor.height }, width, height, 36);
-    draw();
-    return;
-  }
-  const points: Point[] = [];
-  for (const child of view.children) points.push(...childGeometry(child).points);
-  for (const place of view.places) points.push(placePoint(place));
-  for (const route of view.routes) points.push(...route.geometry.points);
-  if (!points.length) {
-    camera = { x: 500, y: 500, zoom: Math.min(width, height) / 1200 };
-  } else {
-    camera = fitCamera(polygonBounds(points), width, height, 56);
-  }
-  draw();
-}
-
-function zoomBy(factor: number): void {
-  const { width, height } = viewSize();
   if (width < 2 || height < 2) return;
-  const sx = width / 2;
-  const sy = height / 2;
-  const before = screenToWorld(camera, width, height, sx, sy);
-  camera.zoom = Math.min(400, Math.max(0.02, camera.zoom * factor));
-  const after = screenToWorld(camera, width, height, sx, sy);
-  camera.x += before.x - after.x;
-  camera.y += before.y - after.y;
+  if (mode === 'overworld' && overworld) {
+    if (overworld.nodes.length === 0) {
+      camera = fitCamera({ minX: 0, minY: 0, maxX: overworld.map.width, maxY: overworld.map.height }, width, height, 40);
+    } else {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const n of overworld.nodes) {
+        minX = Math.min(minX, n.x);
+        minY = Math.min(minY, n.y);
+        maxX = Math.max(maxX, n.x);
+        maxY = Math.max(maxY, n.y);
+      }
+      const pad = 120;
+      camera = fitCamera({ minX: minX - pad, minY: minY - pad, maxX: maxX + pad, maxY: maxY + pad }, width, height, 40);
+    }
+  } else if (mode === 'tilemap' && scene) {
+    const ts = scene.map.tileSize;
+    camera = fitCamera(
+      { minX: 0, minY: 0, maxX: scene.map.width * ts, maxY: scene.map.height * ts },
+      width,
+      height,
+      40,
+    );
+  }
   draw();
-}
-
-function gridStepForZoom(zoom: number): number {
-  const targetWorldSpacing = 80 / Math.max(zoom, 0.02);
-  const magnitude = 10 ** Math.floor(Math.log10(targetWorldSpacing));
-  const normalized = targetWorldSpacing / magnitude;
-  const factor = normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10;
-  return factor * magnitude;
 }
 
 function draw(): void {
-  if (!renderer || !view) return;
   const { width, height } = viewSize();
   if (width < 2 || height < 2) return;
-  const selectedRegion = selection?.type === 'region' ? selection.id : null;
-  const selectedPlace = selection?.type === 'place' ? selection.id : null;
-  const hoveredRegion = hovered?.type === 'region' ? hovered.id : null;
-  const hoveredPlace = hovered?.type === 'place' ? hovered.id : null;
-  const polygons = indoor()
-    ? []
-    : view.children.map((child) => ({
-        points: childGeometry(child).points,
-        fill: child.fill,
-        stroke: child.id === selectedRegion ? '#f2d48a' : child.id === hoveredRegion ? '#a9d8c6' : child.stroke,
-        strokeWidth: child.id === selectedRegion ? 4 : child.id === hoveredRegion ? 3 : 1.75,
-      }));
-  const routes = indoor()
-    ? []
-    : view.routes.map((route) => ({
-        points: route.geometry.points,
-        color: route.style ?? ROUTE_STYLE[route.kind].color,
-        width: route.width ?? ROUTE_STYLE[route.kind].width,
-      }));
-  const places = indoor()
-    ? []
-    : view.places.map((place) => ({
-        ...placePoint(place),
-        fill: place.id === selectedPlace ? '#f2d48a' : place.id === hoveredPlace ? '#a9d8c6' : '#f4ecdf',
-      }));
-  const floor = indoor() ? view.indoor?.activeFloor : null;
-  const tiles =
-    floor?.tiles.map((tile) => ({
-      x: tile.x,
-      y: tile.y,
-      color:
-        selection?.type === 'tile' && selection.x === tile.x && selection.y === tile.y ? '#f2d48a' : TILE_COLORS[tile.tileType],
-    })) ?? [];
-  let grid: { minX: number; minY: number; maxX: number; maxY: number; step: number } | null = null;
-  const corners = [
-    screenToWorld(camera, width, height, 0, 0),
-    screenToWorld(camera, width, height, width, height),
-  ];
-  const minX = Math.min(corners[0].x, corners[1].x);
-  const maxX = Math.max(corners[0].x, corners[1].x);
-  const minY = Math.min(corners[0].y, corners[1].y);
-  const maxY = Math.max(corners[0].y, corners[1].y);
-  grid = gridVisible ? { minX, minY, maxX, maxY, step: floor ? 1 : gridStepForZoom(camera.zoom) } : null;
-  renderer.draw({ camera, width, height, polygons, routes, places, tiles, grid });
-  drawLabels(width, height);
-}
-
-function drawLabels(width: number, height: number): void {
-  const ctx = labelCanvas.getContext('2d');
-  if (!ctx || !view) return;
-  const dpr = labelCanvas.width / width;
+  const dpr = canvas.width / width;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, width, height);
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = '#f6efe2';
-  ctx.strokeStyle = 'rgba(16, 14, 12, 0.9)';
-  ctx.lineJoin = 'round';
-  ctx.lineWidth = 3;
-  const occupied: { left: number; right: number; top: number; bottom: number }[] = [];
-  const placeLabel = (text: string, x: number, y: number, font: string): boolean => {
-    ctx.font = font;
-    const textWidth = ctx.measureText(text).width;
-    const box = { left: x - textWidth / 2 - 4, right: x + textWidth / 2 + 4, top: y - 9, bottom: y + 9 };
-    if (box.left < 4 || box.right > width - 4 || box.top < 4 || box.bottom > height - 4) return false;
-    if (occupied.some((other) => box.left < other.right + 3 && box.right + 3 > other.left && box.top < other.bottom + 2 && box.bottom + 2 > other.top)) return false;
-    ctx.strokeText(text, x, y);
-    ctx.fillText(text, x, y);
-    occupied.push(box);
-    return true;
-  };
-  if (!indoor()) {
-    const selectedRegion = selection?.type === 'region' ? selection.id : null;
-    const hoveredRegion = hovered?.type === 'region' ? hovered.id : null;
-    const showAllLabels = camera.zoom >= 0.12;
-    const regions = [...view.children].sort((a, b) => {
-      const aPriority = a.id === selectedRegion ? 2 : a.id === hoveredRegion ? 1 : 0;
-      const bPriority = b.id === selectedRegion ? 2 : b.id === hoveredRegion ? 1 : 0;
-      return bPriority - aPriority;
-    });
-    for (const child of regions) {
-      if (!showAllLabels && child.id !== selectedRegion && child.id !== hoveredRegion) continue;
-      const center = vertexAverage(childGeometry(child).points);
-      const screen = worldToScreen(camera, width, height, center.x, center.y);
-      const selected = child.id === selectedRegion || child.id === hoveredRegion;
-      const font = selected ? 'bold 15px Palatino, "Songti SC", serif' : '14px Palatino, "Songti SC", serif';
-      for (const offset of [0, -18, 18, -34, 34]) {
-        if (placeLabel(child.name, screen.x, screen.y + offset, font)) break;
-      }
+  ctx.imageSmoothingEnabled = false;
+
+  if (mode === 'overworld') {
+    drawOverworld(width, height);
+  } else {
+    drawTilemap(width, height);
+  }
+}
+
+function drawOverworld(width: number, height: number): void {
+  ctx.fillStyle = '#0c0f16';
+  ctx.fillRect(0, 0, width, height);
+
+  if (gridVisible) {
+    const step = 100;
+    const tl = screenToWorld(camera, width, height, 0, 0);
+    const br = screenToWorld(camera, width, height, width, height);
+    ctx.strokeStyle = 'rgba(130, 145, 180, 0.1)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = Math.floor(tl.x / step) * step; x <= br.x; x += step) {
+      const p = worldToScreen(camera, width, height, x, 0);
+      ctx.moveTo(p.x, 0);
+      ctx.lineTo(p.x, height);
     }
-    const selectedPlace = selection?.type === 'place' ? selection.id : null;
-    const hoveredPlace = hovered?.type === 'place' ? hovered.id : null;
-    const places = [...view.places].sort((a, b) => {
-      const aPriority = a.id === selectedPlace ? 2 : a.id === hoveredPlace ? 1 : 0;
-      const bPriority = b.id === selectedPlace ? 2 : b.id === hoveredPlace ? 1 : 0;
-      return bPriority - aPriority;
-    });
-    for (const place of places) {
-      if (camera.zoom < 0.18 && place.id !== selectedPlace && place.id !== hoveredPlace) continue;
-      const point = placePoint(place);
-      const screen = worldToScreen(camera, width, height, point.x, point.y);
-      const selected = place.id === selectedPlace || place.id === hoveredPlace;
-      const font = selected ? 'bold 13px Palatino, "Songti SC", serif' : '12px Palatino, "Songti SC", serif';
-      for (const [dx, dy] of [[0, 16], [0, -16], [20, 0], [-20, 0]] as const) {
-        if (placeLabel(place.name, screen.x + dx, screen.y + dy, font)) break;
-      }
+    for (let y = Math.floor(tl.y / step) * step; y <= br.y; y += step) {
+      const p = worldToScreen(camera, width, height, 0, y);
+      ctx.moveTo(0, p.y);
+      ctx.lineTo(width, p.y);
     }
-  } else if (!view.indoor?.activeFloor) {
-    ctx.fillText('这栋建筑还没有室内楼层', width / 2, height / 2);
+    ctx.stroke();
   }
 
-  const selectedRegionId = selection?.type === 'region' ? selection.id : null;
-  if (canWrite() && selectedRegionId) {
-    const region = view.children.find((item) => item.id === selectedRegionId);
-    if (region) {
-      for (let index = 0; index < childGeometry(region).points.length; index += 1) {
-        const point = childGeometry(region).points[index];
-        const screen = worldToScreen(camera, width, height, point.x, point.y);
-        ctx.beginPath();
-        ctx.arc(screen.x, screen.y, selectedVertex?.regionId === region.id && selectedVertex.index === index ? 7 : 5, 0, Math.PI * 2);
-        ctx.fillStyle = selectedVertex?.regionId === region.id && selectedVertex.index === index ? '#f2d48a' : '#211b16';
-        ctx.fill();
-        ctx.strokeStyle = '#f2d48a';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-      }
+  if (!overworld) return;
+
+  if (overworld.nodes.length === 0) {
+    ctx.fillStyle = '#7e879d';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '600 18px "PingFang SC", "Microsoft YaHei", sans-serif';
+    ctx.fillText('空白世界总览（0 节点 / 0 地图）', width / 2, height / 2 - 20);
+    ctx.font = '13px ui-monospace, monospace';
+    ctx.fillStyle = '#5c667d';
+    ctx.fillText('AI 可 GET /api/cartographer/prompt 获取制图规范与 34 种像素瓦片字典', width / 2, height / 2 + 12);
+    hint.textContent = '空白顶层点线图 · 点击右上角「制图规范」查看 AI 接入说明';
+    return;
+  }
+
+  const nodeById = new Map(overworld.nodes.map((n) => [n.id, n]));
+
+  // Edges
+  for (const edge of overworld.edges) {
+    const a = nodeById.get(edge.fromNodeId);
+    const b = nodeById.get(edge.toNodeId);
+    if (!a || !b) continue;
+    const style = EDGE_COLORS[edge.kind] ?? EDGE_COLORS.road;
+    ctx.save();
+    ctx.strokeStyle = edge.color ?? style.color;
+    ctx.lineWidth = style.width;
+    ctx.setLineDash(style.dash);
+    ctx.beginPath();
+    const pa = worldToScreen(camera, width, height, a.x, a.y);
+    ctx.moveTo(pa.x, pa.y);
+    for (const wp of edge.waypoints) {
+      const p = worldToScreen(camera, width, height, wp.x, wp.y);
+      ctx.lineTo(p.x, p.y);
+    }
+    const pb = worldToScreen(camera, width, height, b.x, b.y);
+    ctx.lineTo(pb.x, pb.y);
+    ctx.stroke();
+    ctx.restore();
+
+    if (edge.name) {
+      const mid = worldToScreen(camera, width, height, (a.x + b.x) / 2, (a.y + b.y) / 2);
+      ctx.font = '11px "PingFang SC", sans-serif';
+      ctx.fillStyle = '#c8cedc';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(edge.name, mid.x, mid.y - 8);
+    }
+  }
+
+  // Nodes
+  for (const node of overworld.nodes) {
+    const p = worldToScreen(camera, width, height, node.x, node.y);
+    const r = Math.max(8, node.size);
+    const selected = node.id === selectedNodeId;
+    const hovered = node.id === hoveredNodeId;
+
+    if (node.targetMapId) {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r + 5, 0, Math.PI * 2);
+      ctx.strokeStyle = selected || hovered ? '#6bc4ad' : 'rgba(107, 196, 173, 0.35)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    ctx.fillStyle = node.color;
+    ctx.fill();
+    ctx.strokeStyle = selected ? '#ffffff' : hovered ? '#e0b15a' : '#0b0d14';
+    ctx.lineWidth = selected ? 3 : 2;
+    ctx.stroke();
+
+    ctx.font = 'bold 13px "PingFang SC", "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.strokeStyle = 'rgba(11, 13, 20, 0.9)';
+    ctx.lineWidth = 3;
+    ctx.strokeText(node.name, p.x, p.y + r + 5);
+    ctx.fillStyle = '#eef0f5';
+    ctx.fillText(node.name, p.x, p.y + r + 5);
+  }
+
+  hint.textContent = '点线图 · 点击节点查看 · 双击带绿圈节点进入像素 RPG 地图 · 拖空白平移 / 滚轮缩放';
+}
+
+function drawTilemap(width: number, height: number): void {
+  ctx.fillStyle = '#090b10';
+  ctx.fillRect(0, 0, width, height);
+  if (!scene) return;
+
+  const ts = scene.map.tileSize;
+  const scaledTs = ts * camera.zoom;
+  const { width: mapW, height: mapH } = scene.map;
+
+  // Map frame backdrop
+  const tl = worldToScreen(camera, width, height, 0, 0);
+  const br = worldToScreen(camera, width, height, mapW * ts, mapH * ts);
+  ctx.fillStyle = '#141720';
+  ctx.fillRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+  ctx.strokeStyle = '#3c4359';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(tl.x - 0.5, tl.y - 0.5, br.x - tl.x + 1, br.y - tl.y + 1);
+
+  ctx.imageSmoothingEnabled = false;
+  for (const layer of LAYER_KEYS) {
+    const data = scene.layers[layer];
+    for (const [k, tile] of Object.entries(data)) {
+      const [xs, ys] = k.split(',');
+      const x = Number(xs);
+      const y = Number(ys);
+      const pos = worldToScreen(camera, width, height, x * ts, y * ts);
+      const sprite = getTileSprite(tile);
+      ctx.drawImage(sprite, Math.round(pos.x), Math.round(pos.y), Math.ceil(scaledTs), Math.ceil(scaledTs));
+    }
+  }
+
+  if (gridVisible && scaledTs >= 8) {
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = 0; x <= mapW; x++) {
+      const p = worldToScreen(camera, width, height, x * ts, 0);
+      ctx.moveTo(p.x, tl.y);
+      ctx.lineTo(p.x, br.y);
+    }
+    for (let y = 0; y <= mapH; y++) {
+      const p = worldToScreen(camera, width, height, 0, y * ts);
+      ctx.moveTo(tl.x, p.y);
+      ctx.lineTo(br.x, p.y);
+    }
+    ctx.stroke();
+  }
+
+  // Portal highlights
+  for (const portal of scene.portals) {
+    const p = worldToScreen(camera, width, height, portal.x * ts, portal.y * ts);
+    const pw = portal.width * scaledTs;
+    const ph = portal.height * scaledTs;
+    const active = hoveredPortal?.id === portal.id;
+    ctx.save();
+    ctx.strokeStyle = portal.targetMapId ? (active ? '#ffe88a' : '#6bc4ad') : '#e07a5f';
+    ctx.fillStyle = portal.targetMapId ? 'rgba(107, 196, 173, 0.18)' : 'rgba(224, 122, 95, 0.18)';
+    ctx.lineWidth = active ? 3 : 2;
+    ctx.fillRect(p.x, p.y, pw, ph);
+    ctx.strokeRect(p.x + 1, p.y + 1, pw - 2, ph - 2);
+    if (portal.label && (active || scaledTs >= 18)) {
+      ctx.font = 'bold 11px "PingFang SC", sans-serif';
+      const tw = ctx.measureText(portal.label).width;
+      const lx = p.x + pw / 2;
+      const ly = p.y - 10;
+      ctx.fillStyle = 'rgba(12, 15, 22, 0.88)';
+      ctx.fillRect(lx - tw / 2 - 4, ly - 8, tw + 8, 16);
+      ctx.fillStyle = '#eef0f5';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(portal.label, lx, ly);
+    }
+    ctx.restore();
+  }
+
+  // Hover / selected tile
+  if (hoveredTile) {
+    const p = worldToScreen(camera, width, height, hoveredTile.x * ts, hoveredTile.y * ts);
+    ctx.strokeStyle = activeBrush ? '#e0b15a' : '#6bc4ad';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(p.x, p.y, scaledTs, scaledTs);
+  }
+  if (selectedTile) {
+    const p = worldToScreen(camera, width, height, selectedTile.x * ts, selectedTile.y * ts);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(p.x + 1, p.y + 1, scaledTs - 2, scaledTs - 2);
+  }
+
+  hint.textContent = hoveredPortal
+    ? `门：${hoveredPortal.label || hoveredPortal.kind}${hoveredPortal.targetMapId ? '（点击进入）' : '（未连接目标）'}`
+    : activeBrush
+      ? `画笔：${TILE_DEFS[activeBrush].name}（${activeLayer} 层） · 点击落子 · 再点当前画笔取消`
+      : '像素 RPG 地图 · 点击带边框的门进入下一层 · 拖空白平移 / 滚轮缩放';
+}
+
+function renderCrumbs(): void {
+  crumbs.replaceChildren();
+  const rootBtn = document.createElement('button');
+  rootBtn.type = 'button';
+  rootBtn.textContent = overworld?.map.name || '世界总览';
+  rootBtn.classList.toggle('active', mode === 'overworld');
+  rootBtn.addEventListener('click', () => {
+    void openOverworld(true);
+  });
+  crumbs.append(rootBtn);
+
+  if (mode === 'tilemap' && scene) {
+    for (const c of scene.breadcrumb) {
+      if (c.kind === 'overworld') continue;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = c.name;
+      btn.classList.toggle('active', c.id === scene.map.id);
+      btn.addEventListener('click', () => {
+        void openScene(c.id, true);
+      });
+      crumbs.append(btn);
     }
   }
 }
 
-function pick(worldPoint: Point): Selection {
-  if (!view) return null;
-  if (indoor()) {
-    const floor = view.indoor?.activeFloor;
-    if (!floor) return null;
-    const x = Math.floor(worldPoint.x);
-    const y = Math.floor(worldPoint.y);
-    if (x < 0 || y < 0 || x >= floor.width || y >= floor.height) return null;
-    return { type: 'tile', x, y };
+function renderSceneInfo(): void {
+  if (mode === 'overworld' && overworld) {
+    sceneInfo.innerHTML = `<strong>${esc(overworld.map.name)}</strong>点线缩略图 · ${overworld.nodes.length} 节点 · ${overworld.edges.length} 连线`;
+  } else if (mode === 'tilemap' && scene) {
+    sceneInfo.innerHTML = `<strong>${esc(scene.map.name)}</strong>${scene.map.width}×${scene.map.height} 像素格 · ${scene.portals.length} 扇门 · rev ${scene.map.revision}`;
+  } else {
+    sceneInfo.textContent = '未加载';
   }
-  const radius = Math.min(18, Math.max(4, 12 / camera.zoom));
-  for (let i = view.places.length - 1; i >= 0; i -= 1) {
-    const place = view.places[i];
-    if (distance(worldPoint, placePoint(place)) <= radius) return { type: 'place', id: place.id };
+}
+
+function renderTree(): void {
+  treeEl.replaceChildren();
+  const renderNode = (node: MapTreeNode, depth: number) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'tree-item';
+    btn.style.paddingLeft = `${0.6 + depth * 0.8}rem`;
+    const active = (mode === 'overworld' && node.kind === 'overworld') || (mode === 'tilemap' && scene?.map.id === node.id);
+    if (active) btn.classList.add('active');
+    btn.innerHTML = `<span>${esc(node.name)}</span><small>${node.kind === 'overworld' ? '点线图' : `${node.width}×${node.height}`}</small>`;
+    btn.addEventListener('click', () => {
+      if (node.kind === 'overworld') void openOverworld(true);
+      else void openScene(node.id, true);
+    });
+    treeEl.append(btn);
+    for (const child of node.children) renderNode(child, depth + 1);
+  };
+  for (const r of treeData) renderNode(r, 0);
+}
+
+function renderPalette(): void {
+  paletteSection.hidden = mode !== 'tilemap' || !canWrite();
+  if (paletteSection.hidden) return;
+
+  layerTabs.replaceChildren();
+  for (const l of LAYER_KEYS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = l;
+    btn.classList.toggle('active', activeLayer === l);
+    btn.addEventListener('click', () => {
+      activeLayer = l;
+      renderPalette();
+    });
+    layerTabs.append(btn);
   }
-  for (let i = view.children.length - 1; i >= 0; i -= 1) {
-    const child = view.children[i];
-    if (pointInPolygon(worldPoint, childGeometry(child).points)) return { type: 'region', id: child.id };
+
+  paletteEl.replaceChildren();
+  for (const type of TILE_TYPES) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'swatch';
+    if (activeBrush === type) btn.classList.add('active');
+    const icon = document.createElement('canvas');
+    icon.width = 16;
+    icon.height = 16;
+    icon.getContext('2d')!.drawImage(getTileSprite(type), 0, 0);
+    const label = document.createElement('span');
+    label.textContent = TILE_DEFS[type].name;
+    btn.append(icon, label);
+    btn.addEventListener('click', () => {
+      activeBrush = activeBrush === type ? null : type;
+      activeLayer = TILE_DEFS[type].defaultLayer;
+      renderPalette();
+      draw();
+    });
+    paletteEl.append(btn);
+  }
+}
+
+function renderInspector(): void {
+  inspector.replaceChildren();
+  if (mode === 'overworld') {
+    const node = overworld?.nodes.find((n) => n.id === selectedNodeId) ?? null;
+    if (!node) {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.textContent = canWrite()
+        ? '点击节点查看详情；或新建一个顶层节点 / 让制图 AI 绘制定稿。'
+        : '点击节点查看详情；双击已绑定地图的节点可进入。';
+      inspector.append(p);
+      if (canWrite()) {
+        const addBtn = document.createElement('button');
+        addBtn.type = 'button';
+        addBtn.className = 'primary';
+        addBtn.textContent = '新建节点';
+        addBtn.addEventListener('click', async () => {
+          const name = prompt('节点名称：');
+          if (!name) return;
+          const x = Math.round(camera.x);
+          const y = Math.round(camera.y);
+          const created = await api.upsertNode({ name, x, y, kind: 'city' });
+          selectedNodeId = created.id;
+          await reload();
+          setStatus(`已创建节点「${name}」`);
+        });
+        inspector.append(addBtn);
+      }
+      return;
+    }
+
+    const box = document.createElement('div');
+    box.className = 'info-box';
+    box.innerHTML = `<strong>${esc(node.name)}</strong>类型：${node.kind} · 坐标：(${Math.round(node.x)}, ${Math.round(node.y)})<br/>${esc(node.description || '无描述')}`;
+    inspector.append(box);
+
+    const row = document.createElement('div');
+    row.className = 'row';
+    if (node.targetMapId) {
+      const enterBtn = document.createElement('button');
+      enterBtn.type = 'button';
+      enterBtn.className = 'primary';
+      enterBtn.textContent = '进入像素地图';
+      enterBtn.addEventListener('click', () => void openScene(node.targetMapId!, true));
+      row.append(enterBtn);
+    } else if (canWrite()) {
+      const mkBtn = document.createElement('button');
+      mkBtn.type = 'button';
+      mkBtn.className = 'primary';
+      mkBtn.textContent = '创建并绑定像素地图';
+      mkBtn.addEventListener('click', async () => {
+        const created = await api.createScene({
+          name: node.name,
+          width: 24,
+          height: 18,
+          parentMapId: overworld!.map.id,
+          baseTile: 'grass',
+        });
+        await api.upsertNode({ ...node, targetMapId: created.id });
+        await reload();
+        await openScene(created.id, true);
+        setStatus(`已创建并进入「${node.name}」`);
+      });
+      row.append(mkBtn);
+    }
+    if (canWrite()) {
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.textContent = '删除节点';
+      delBtn.addEventListener('click', async () => {
+        if (!confirm(`确认删除节点「${node.name}」？`)) return;
+        await api.deleteNode(node.id);
+        selectedNodeId = null;
+        await reload();
+        setStatus('已删除节点');
+      });
+      row.append(delBtn);
+    }
+    inspector.append(row);
+  } else if (mode === 'tilemap' && scene) {
+    if (!selectedTile) {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.textContent = '点击格子查看图层或门；直接点击带绿框的门即可进入目标地图。';
+      inspector.append(p);
+      return;
+    }
+    const k = tileKey(selectedTile.x, selectedTile.y);
+    const portal = scene.portals.find(
+      (pt) => selectedTile!.x >= pt.x && selectedTile!.x < pt.x + pt.width && selectedTile!.y >= pt.y && selectedTile!.y < pt.y + pt.height,
+    );
+    const info = document.createElement('div');
+    info.className = 'info-box';
+    const layerSummary = LAYER_KEYS.map((l) => `${l}: ${scene!.layers[l][k] ?? '—'}`).join(' · ');
+    info.innerHTML = `<strong>格子 (${selectedTile.x}, ${selectedTile.y})</strong>${esc(layerSummary)}`;
+    inspector.append(info);
+
+    const row = document.createElement('div');
+    row.className = 'row';
+    if (portal?.targetMapId) {
+      const enter = document.createElement('button');
+      enter.type = 'button';
+      enter.className = 'primary';
+      enter.textContent = `进入：${portal.label || portal.targetMapId}`;
+      enter.addEventListener('click', () => void openScene(portal.targetMapId!, true));
+      row.append(enter);
+    }
+    if (portal && canWrite()) {
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.textContent = '删门';
+      del.addEventListener('click', async () => {
+        await api.deletePortal(portal.id);
+        await reload();
+        setStatus('已删除门');
+      });
+      row.append(del);
+    }
+    if (!portal && canWrite()) {
+      const addPortal = document.createElement('button');
+      addPortal.type = 'button';
+      addPortal.textContent = '在此设门并建新层';
+      addPortal.addEventListener('click', async () => {
+        const name = prompt('门通往的新场景名称：');
+        if (!name) return;
+        const target = await api.createScene({
+          name,
+          width: 16,
+          height: 12,
+          parentMapId: scene!.map.id,
+          baseTile: 'floor',
+        });
+        await api.upsertPortal({
+          sourceMapId: scene!.map.id,
+          x: selectedTile!.x,
+          y: selectedTile!.y,
+          kind: 'door',
+          label: `进入${name}`,
+          targetMapId: target.id,
+          targetX: Math.floor(target.width / 2),
+          targetY: target.height - 2,
+          createReturnPortal: true,
+        });
+        await reload();
+        setStatus(`已创建双向门 -> ${name}`);
+      });
+      row.append(addPortal);
+    }
+    inspector.append(row);
+  }
+}
+
+async function reload(): Promise<void> {
+  const [ow, tr] = await Promise.all([api.overworld(), api.tree()]);
+  overworld = ow;
+  treeData = tr.tree;
+  if (mode === 'tilemap' && scene) {
+    scene = await api.scene(scene.map.id);
+  }
+  renderCrumbs();
+  renderSceneInfo();
+  renderTree();
+  renderPalette();
+  renderInspector();
+  draw();
+}
+
+async function openOverworld(pushHistory: boolean): Promise<void> {
+  if (pushHistory && mode === 'tilemap' && scene) {
+    backStack.push({ mode: 'tilemap', mapId: scene.map.id });
+  }
+  mode = 'overworld';
+  selectedTile = null;
+  hoveredPortal = null;
+  activeBrush = null;
+  await reload();
+  fit();
+}
+
+async function openScene(mapId: string, pushHistory: boolean): Promise<void> {
+  if (pushHistory) {
+    backStack.push({ mode, mapId: scene?.map.id ?? null });
+  }
+  scene = await api.scene(mapId);
+  mode = 'tilemap';
+  selectedNodeId = null;
+  selectedTile = null;
+  await reload();
+  fit();
+}
+
+function findNodeAt(sx: number, sy: number): OverworldNode | null {
+  if (!overworld) return null;
+  const { width, height } = viewSize();
+  for (let i = overworld.nodes.length - 1; i >= 0; i--) {
+    const n = overworld.nodes[i];
+    const p = worldToScreen(camera, width, height, n.x, n.y);
+    if (Math.hypot(p.x - sx, p.y - sy) <= Math.max(12, n.size + 4)) return n;
   }
   return null;
 }
 
-function renderChrome(): void {
-  crumbs.replaceChildren();
-  const root = document.createElement('button');
-  root.type = 'button';
-  root.textContent = '世界';
-  root.addEventListener('click', () => goto(null));
-  crumbs.append(root);
-  for (const crumb of view?.breadcrumb ?? []) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.textContent = `${crumb.name}`;
-    button.title = LEVEL_LABEL[crumb.level];
-    button.addEventListener('click', () => goto(crumb.id));
-    crumbs.append(button);
-  }
-  who.textContent = scopes.length ? scopes.join(' · ') : '未登录';
-
-  childrenBox.replaceChildren();
-  if (indoor()) {
-    childrenBox.append(note('建筑内部显示室内平面，不叠加子区域。'));
-  } else if (!view?.children.length) {
-    childrenBox.append(note('没有直接子级。'));
-  } else {
-    for (const child of view.children) {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'item' + (selection?.type === 'region' && selection.id === child.id ? ' active' : '');
-      button.innerHTML = `${esc(child.name)}<small>${esc(LEVEL_LABEL[child.level])}</small>`;
-      button.addEventListener('click', () => {
-        selection = { type: 'region', id: child.id };
-        formDirty = false;
-        renderChrome();
-        draw();
-      });
-      button.addEventListener('dblclick', () => goto(child.id));
-      childrenBox.append(button);
-    }
-  }
-
-  placesBox.replaceChildren();
-  if (!view?.places.length) placesBox.append(note('这一层没有地点。'));
-  for (const place of view?.places ?? []) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'item' + (selection?.type === 'place' && selection.id === place.id ? ' active' : '');
-    button.innerHTML = `${esc(place.name)}<small>${esc(place.kind)} · ${place.x.toFixed(0)}, ${place.y.toFixed(0)}</small>`;
-    button.addEventListener('click', () => {
-      selection = { type: 'place', id: place.id };
-      formDirty = false;
-      renderChrome();
-      draw();
-    });
-    placesBox.append(button);
-  }
-
-  indoorSection.hidden = !indoor();
-  floorsBox.replaceChildren();
-  if (indoor()) {
-    const floors = view?.indoor?.floors ?? [];
-    if (!floors.length) {
-      floorsBox.append(note('还没有楼层。'));
-      if (canWrite() && view?.region) {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.textContent = '添加门厅';
-        button.addEventListener('click', () => addDefaultFloor());
-        floorsBox.append(button);
-      }
-    } else {
-      const select = document.createElement('select');
-      for (const floor of floors) {
-        const option = document.createElement('option');
-        option.value = floor.id;
-        option.textContent = `${floor.floorIndex} · ${floor.name}`;
-        if (view?.indoor?.activeFloor?.id === floor.id) option.selected = true;
-        select.append(option);
-      }
-      select.addEventListener('change', () => {
-        floorId = select.value;
-        void reload(false);
-      });
-      floorsBox.append(select);
-    }
-  }
-
-  if (!formDirty) {
-    renderCurrent();
-    renderEditor();
-  }
-  const floor = view?.indoor?.activeFloor;
-  hint.textContent = indoor()
-    ? floor
-      ? '滚轮或 +/− 缩放 · 空白拖动或 Space+拖动平移 · 点击格子选中，有 write 权限时用色块修改。'
-      : '进入建筑后显示室内平面 · 滚轮或 +/− 缩放 · 空白拖动或 Space+拖动平移。'
-    : `滚轮或 +/− 缩放 · 空白拖动或 Space+拖动平移 · 双击区域下钻${canWrite() ? ' · 点选区域后拖顶点、点边插点，选中顶点后 Delete 删除 · Shift+拖动平移区域' : ''}。`;
+function findTileAt(sx: number, sy: number): { x: number; y: number } | null {
+  if (!scene) return null;
+  const { width, height } = viewSize();
+  const w = screenToWorld(camera, width, height, sx, sy);
+  const ts = scene.map.tileSize;
+  const x = Math.floor(w.x / ts);
+  const y = Math.floor(w.y / ts);
+  if (x < 0 || y < 0 || x >= scene.map.width || y >= scene.map.height) return null;
+  return { x, y };
 }
 
-function note(text: string): HTMLParagraphElement {
-  const p = document.createElement('p');
-  p.className = 'empty';
-  p.textContent = text;
-  return p;
-}
-
-function renderCurrent(): void {
-  currentForm.replaceChildren();
-  const region = view?.region;
-  if (!region) {
-    currentForm.append(note('世界根没有可编辑字段。双击一块大陆进入。'));
-    return;
-  }
-  currentForm.append(
-    field('名称', 'text', region.name, 'name'),
-    field('描述', 'textarea', region.description, 'description'),
-    field('标签', 'text', region.tags.join(', '), 'tags'),
+function findPortalAt(tile: { x: number; y: number } | null): Portal | null {
+  if (!scene || !tile) return null;
+  return (
+    scene.portals.find(
+      (pt) => tile.x >= pt.x && tile.x < pt.x + pt.width && tile.y >= pt.y && tile.y < pt.y + pt.height,
+    ) ?? null
   );
-  const row = document.createElement('div');
-  row.className = 'row';
-  const save = document.createElement('button');
-  save.type = 'submit';
-  save.textContent = '保存当前区域';
-  save.disabled = !canWrite();
-  const enter = document.createElement('button');
-  enter.type = 'button';
-  enter.textContent = region.level === 'building' ? '查看室内' : '进入';
-  enter.disabled = region.level === 'building';
-  enter.addEventListener('click', () => goto(region.id));
-  row.append(save, enter);
-  currentForm.append(row);
 }
 
-function renderEditor(): void {
-  editor.replaceChildren();
-  palette.hidden = true;
-  palette.replaceChildren();
-  if (!view || !selection) {
-    editor.append(note('在画布上点选区域、地点或室内格子。'));
-    return;
-  }
-  if (selection.type === 'region') {
-    const selectedId = selection.id;
-    const found = view.children.find((child) => child.id === selectedId);
-    if (!found) {
-      editor.append(note('选中的区域不在当前层。'));
-      return;
+canvas.addEventListener('pointerdown', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  const sx = e.clientX - rect.left;
+  const sy = e.clientY - rect.top;
+  if (mode === 'overworld') {
+    const node = findNodeAt(sx, sy);
+    if (node && canWrite()) {
+      dragging = { type: 'node', startX: sx, startY: sy, nodeId: node.id, moved: false };
+    } else {
+      dragging = { type: 'pan', startX: sx, startY: sy, moved: false };
     }
-    editor.append(
-      note(`${LEVEL_LABEL[found.level]} · ${found.id}`),
-      field('名称', 'text', found.name, 'name'),
-      field('描述', 'textarea', found.description, 'description'),
-      field('标签', 'text', found.tags.join(', '), 'tags'),
-    );
-    const row = document.createElement('div');
-    row.className = 'row';
-    const save = document.createElement('button');
-    save.type = 'submit';
-    save.textContent = '保存选中区域';
-    save.disabled = !canWrite();
-    const go = document.createElement('button');
-    go.type = 'button';
-    go.textContent = '进入';
-    go.addEventListener('click', () => goto(found.id));
-    row.append(save, go);
-    editor.append(row);
-    return;
+  } else {
+    dragging = { type: 'pan', startX: sx, startY: sy, moved: false };
   }
-  if (selection.type === 'place') {
-    const selectedId = selection.id;
-    const found = view.places.find((item) => item.id === selectedId);
-    if (!found) {
-      editor.append(note('选中的地点不在当前层。'));
-      return;
-    }
-    editor.append(
-      field('名称', 'text', found.name, 'name'),
-      field('描述', 'textarea', found.description, 'description'),
-      field('标签', 'text', found.tags.join(', '), 'tags'),
-      field('类型', 'text', found.kind, 'kind'),
-      field('x', 'number', String(found.x), 'x'),
-      field('y', 'number', String(found.y), 'y'),
-    );
-    const save = document.createElement('button');
-    save.type = 'submit';
-    save.textContent = '保存地点';
-    save.disabled = !canWrite();
-    editor.append(save);
-    return;
-  }
-  const floor = view.indoor?.activeFloor;
-  const tileX = selection.x;
-  const tileY = selection.y;
-  const tile = floor?.tiles.find((item) => item.x === tileX && item.y === tileY);
-  editor.append(note(`格子 ${tileX}, ${tileY} · ${tile ? TILE_LABEL[tile.tileType] : '空'}`));
-  palette.hidden = false;
-  for (const tileType of TILE_TYPES) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'swatch';
-    button.disabled = !canWrite() || !floor;
-    button.innerHTML = `<i style="background:${TILE_COLORS[tileType]}"></i>${esc(TILE_LABEL[tileType])}`;
-    button.addEventListener('click', () => setTile(tileType));
-    palette.append(button);
-  }
-  if (!canWrite()) palette.append(note('当前密钥不能写入。'));
-}
-
-function field(labelText: string, type: 'text' | 'textarea' | 'number', value: string, name: string): HTMLLabelElement {
-  const label = document.createElement('label');
-  label.textContent = labelText;
-  const input = type === 'textarea' ? document.createElement('textarea') : document.createElement('input');
-  if (input instanceof HTMLInputElement) input.type = type === 'number' ? 'number' : 'text';
-  input.name = name;
-  input.value = value;
-  input.addEventListener('input', () => {
-    formDirty = true;
-  });
-  label.append(input);
-  return label;
-}
-
-function readForm(form: HTMLFormElement): Record<string, string> {
-  const result: Record<string, string> = {};
-  for (const element of Array.from(form.elements)) {
-    if (!(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)) continue;
-    if (element.name) result[element.name] = element.value;
-  }
-  return result;
-}
-
-function tagsOf(value: string): string[] {
-  return value.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean);
-}
-
-async function reload(refit: boolean): Promise<void> {
-  view = await api.view(regionId, floorId);
-  if (view.indoor?.activeFloor) floorId = view.indoor.activeFloor.id;
-  if (refit) fit();
-  renderChrome();
-  draw();
-}
-
-async function goto(next: string | null): Promise<void> {
-  regionId = next;
-  floorId = null;
-  selection = null;
-  formDirty = false;
-  preview = null;
-  await reload(true);
-}
-
-async function addDefaultFloor(): Promise<void> {
-  if (!view?.region) return;
-  const floor = await api.createFloor(view.region.id, { name: '门厅', floorIndex: 0, width: 12, height: 10 });
-  floorId = floor.id;
-  await reload(true);
-  setStatus('已添加楼层');
-}
-
-async function setTile(tileType: TileType): Promise<void> {
-  const floor = view?.indoor?.activeFloor;
-  if (!floor || selection?.type !== 'tile') return;
-  const { x, y } = selection;
-  const tiles = floor.tiles
-    .filter((tile) => !(tile.x === x && tile.y === y))
-    .map((tile) => ({ x: tile.x, y: tile.y, tileType: tile.tileType }));
-  tiles.push({ x, y, tileType });
-  await api.setTiles(floor.id, tiles);
-  await reload(false);
-  setStatus('室内 tile 已写入');
-}
-
-currentForm.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  if (!view?.region) return;
-  const data = readForm(currentForm);
-  try {
-    await api.patchRegion(view.region.id, {
-      name: data.name,
-      description: data.description,
-      tags: tagsOf(data.tags ?? ''),
-    });
-    formDirty = false;
-    await reload(false);
-    setStatus('当前区域已保存，API 立即可见');
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : '保存失败', true);
-  }
+  canvas.setPointerCapture(e.pointerId);
 });
 
-editor.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  if (!selection) return;
-  const data = readForm(editor);
-  try {
-    if (selection.type === 'region') {
-      await api.patchRegion(selection.id, {
-        name: data.name,
-        description: data.description,
-        tags: tagsOf(data.tags ?? ''),
-      });
-    } else if (selection.type === 'place') {
-      await api.patchPlace(selection.id, {
-        name: data.name,
-        description: data.description,
-        tags: tagsOf(data.tags ?? ''),
-        kind: data.kind,
-        x: Number(data.x),
-        y: Number(data.y),
-      });
-    }
-    formDirty = false;
-    await reload(false);
-    setStatus('已保存到 SQLite');
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : '保存失败', true);
-  }
-});
-
-function eventPoint(event: { clientX: number; clientY: number }): Point {
-  const rect = glCanvas.getBoundingClientRect();
+canvas.addEventListener('pointermove', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  const sx = e.clientX - rect.left;
+  const sy = e.clientY - rect.top;
   const { width, height } = viewSize();
-  return screenToWorld(camera, width, height, event.clientX - rect.left, event.clientY - rect.top);
-}
 
-function nearestVertexIndex(region: Region, clientX: number, clientY: number): number | null {
-  const rect = glCanvas.getBoundingClientRect();
-  const { width, height } = viewSize();
-  const x = clientX - rect.left;
-  const y = clientY - rect.top;
-  let nearestIndex: number | null = null;
-  let nearestDistance = Infinity;
-  for (let index = 0; index < childGeometry(region).points.length; index += 1) {
-    const point = childGeometry(region).points[index];
-    const screen = worldToScreen(camera, width, height, point.x, point.y);
-    const distance = Math.hypot(screen.x - x, screen.y - y);
-    if (distance <= 10 && distance < nearestDistance) {
-      nearestIndex = index;
-      nearestDistance = distance;
-    }
-  }
-  return nearestIndex;
-}
-
-function nearestEdgePoint(region: Region, clientX: number, clientY: number): { index: number; point: Point } | null {
-  const rect = glCanvas.getBoundingClientRect();
-  const { width, height } = viewSize();
-  const points = childGeometry(region).points;
-  const target = { x: clientX - rect.left, y: clientY - rect.top };
-  let nearest: { index: number; distance: number; point: Point } | null = null;
-  for (let index = 0; index < points.length; index += 1) {
-    const a = points[index];
-    const b = points[(index + 1) % points.length];
-    const aScreen = worldToScreen(camera, width, height, a.x, a.y);
-    const bScreen = worldToScreen(camera, width, height, b.x, b.y);
-    const dx = bScreen.x - aScreen.x;
-    const dy = bScreen.y - aScreen.y;
-    const lengthSquared = dx * dx + dy * dy;
-    const t = lengthSquared === 0 ? 0 : Math.max(0, Math.min(1, ((target.x - aScreen.x) * dx + (target.y - aScreen.y) * dy) / lengthSquared));
-    const screenPoint = { x: aScreen.x + t * dx, y: aScreen.y + t * dy };
-    const distance = Math.hypot(screenPoint.x - target.x, screenPoint.y - target.y);
-    if (distance <= 9 && (!nearest || distance < nearest.distance)) {
-      nearest = { index, distance, point: { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t } };
-    }
-  }
-  return nearest ? { index: nearest.index + 1, point: nearest.point } : null;
-}
-
-async function saveGeometry(regionId: string, geometry: Polygon, successMessage: string): Promise<void> {
-  if (geometrySaving) {
-    setStatus('区域轮廓正在保存，请稍后再编辑', true);
-    return;
-  }
-  geometrySaving = true;
-  try {
-    await api.patchRegion(regionId, { geometry });
-    preview = null;
-    formDirty = false;
-    await reload(false);
-    setStatus(successMessage);
-  } catch (error) {
-    preview = null;
-    setStatus(error instanceof Error ? error.message : '区域多边形保存失败', true);
-    draw();
-  } finally {
-    geometrySaving = false;
-  }
-}
-
-function insertVertex(region: Region, edgeIndex: number, point: Point): void {
-  if (geometrySaving) return;
-  const points = [...childGeometry(region).points];
-  points.splice(edgeIndex, 0, point);
-  selectedVertex = { regionId: region.id, index: edgeIndex };
-  void saveGeometry(region.id, { type: 'Polygon', points }, '已插入并保存顶点');
-}
-
-function deleteSelectedVertex(): void {
-  const currentSelection = selection;
-  const vertex = selectedVertex;
-  if (geometrySaving || !canWrite() || currentSelection?.type !== 'region' || vertex?.regionId !== currentSelection.id) return;
-  const region = view?.children.find((item) => item.id === currentSelection.id);
-  if (!region) return;
-  const points = childGeometry(region).points;
-  if (points.length <= 3) {
-    setStatus('区域至少需要保留 3 个顶点', true);
-    return;
-  }
-  const next = points.filter((_point, index) => index !== vertex.index);
-  selectedVertex = null;
-  void saveGeometry(region.id, { type: 'Polygon', points: next }, '已删除并保存顶点');
-}
-
-function sameSelection(a: Selection, b: Selection): boolean {
-  if (a === null || b === null) return a === b;
-  if (a.type !== b.type) return false;
-  if (a.type === 'tile' && b.type === 'tile') return a.x === b.x && a.y === b.y;
-  return 'id' in a && 'id' in b && a.id === b.id;
-}
-
-glCanvas.addEventListener('pointerdown', (event) => {
-  if (!view) return;
-  glCanvas.focus({ preventScroll: true });
-  glCanvas.setPointerCapture(event.pointerId);
-  const worldPoint = eventPoint(event);
-  const hit = pick(worldPoint);
-  if (event.button === 1 || event.altKey || spacePanning) {
-    event.preventDefault();
-    drag = { kind: 'pan', x: event.clientX, y: event.clientY, moved: false, selectOnClick: false };
-    return;
-  }
-  if (geometrySaving) return;
-  if (event.button !== 0) return;
-  const selectedRegionId = selection?.type === 'region' ? selection.id : null;
-  if (canWrite() && selectedRegionId && !event.shiftKey && (hit === null || (hit.type === 'region' && hit.id === selectedRegionId))) {
-    const region = view.children.find((item) => item.id === selectedRegionId);
-    if (region) {
-      const vertexIndex = nearestVertexIndex(region, event.clientX, event.clientY);
-      if (vertexIndex !== null) {
-        selectedVertex = { regionId: region.id, index: vertexIndex };
-        drag = { kind: 'vertex', id: region.id, index: vertexIndex, origin: childGeometry(region), start: worldPoint, moved: false };
+  if (dragging) {
+    const dx = sx - dragging.startX;
+    const dy = sy - dragging.startY;
+    if (Math.abs(dx) + Math.abs(dy) > 3) dragging.moved = true;
+    dragging.startX = sx;
+    dragging.startY = sy;
+    if (dragging.type === 'pan') {
+      camera.x -= dx / camera.zoom;
+      camera.y -= dy / camera.zoom;
+      draw();
+    } else if (dragging.type === 'node' && dragging.nodeId && overworld) {
+      const node = overworld.nodes.find((n) => n.id === dragging!.nodeId);
+      if (node) {
+        node.x += dx / camera.zoom;
+        node.y += dy / camera.zoom;
         draw();
-        return;
-      }
-      const edge = nearestEdgePoint(region, event.clientX, event.clientY);
-      if (edge) {
-        insertVertex(region, edge.index, edge.point);
-        draw();
-        return;
       }
     }
-  }
-  if (canWrite() && hit?.type === 'place' && !event.shiftKey) {
-    const place = view.places.find((item) => item.id === hit.id)!;
-    drag = { kind: 'place', id: hit.id, originX: place.x, originY: place.y, start: worldPoint, moved: false };
-    selection = hit;
-    selectedVertex = null;
     return;
   }
-  if (canWrite() && event.shiftKey && hit?.type === 'region') {
-    const region = view.children.find((item) => item.id === hit.id)!;
-    drag = { kind: 'region', id: hit.id, origin: region.geometry, start: worldPoint, moved: false };
-    selection = hit;
-    selectedVertex = null;
-    return;
-  }
-  drag = { kind: 'pan', x: event.clientX, y: event.clientY, moved: false, selectOnClick: true };
-  if (hit && !sameSelection(selection, hit)) selectedVertex = null;
-  if (hit) selection = hit;
-});
 
-glCanvas.addEventListener('pointermove', (event) => {
-  if (!drag) {
-    const hit = view ? pick(eventPoint(event)) : null;
-    if (!sameSelection(hit, hovered)) {
-      hovered = hit;
+  if (mode === 'overworld') {
+    const node = findNodeAt(sx, sy);
+    const next = node?.id ?? null;
+    if (next !== hoveredNodeId) {
+      hoveredNodeId = next;
+      canvas.style.cursor = node ? 'pointer' : 'grab';
       draw();
     }
-    glCanvas.style.cursor = spacePanning ? 'grab' : hit ? 'pointer' : 'grab';
-    return;
+  } else {
+    const tile = findTileAt(sx, sy);
+    hoveredTile = tile;
+    hoveredPortal = findPortalAt(tile);
+    canvas.style.cursor = hoveredPortal?.targetMapId ? 'pointer' : activeBrush ? 'crosshair' : 'grab';
+    if (width > 0 && height > 0) draw();
   }
-  const currentDrag = drag;
-  const worldPoint = eventPoint(event);
-  if (currentDrag.kind === 'pan') {
-    const dx = event.clientX - currentDrag.x;
-    const dy = event.clientY - currentDrag.y;
-    if (Math.hypot(dx, dy) > 3) currentDrag.moved = true;
-    camera.x -= dx / camera.zoom;
-    camera.y -= dy / camera.zoom;
-    currentDrag.x = event.clientX;
-    currentDrag.y = event.clientY;
-    draw();
-    return;
-  }
-  const dx = worldPoint.x - currentDrag.start.x;
-  const dy = worldPoint.y - currentDrag.start.y;
-  if (Math.hypot(dx, dy) * camera.zoom > 2) currentDrag.moved = true;
-  if (currentDrag.kind === 'place') preview = { kind: 'place', id: currentDrag.id, x: currentDrag.originX + dx, y: currentDrag.originY + dy };
-  if (currentDrag.kind === 'region') preview = { kind: 'region', id: currentDrag.id, geometry: translatePolygon(currentDrag.origin, dx, dy) };
-  if (currentDrag.kind === 'vertex') {
-    const points = currentDrag.origin.points.map((point, index) => index === currentDrag.index ? worldPoint : point);
-    preview = { kind: 'region', id: currentDrag.id, geometry: { type: 'Polygon', points } };
-    selectedVertex = { regionId: currentDrag.id, index: currentDrag.index };
-  }
-  draw();
 });
 
-glCanvas.addEventListener('pointerup', async (event) => {
-  const finished = drag;
-  drag = null;
-  if (!finished) return;
-  if (!finished.moved) {
-    preview = null;
-    if (finished.kind === 'pan' && !finished.selectOnClick) return;
-    const hit = finished.kind === 'vertex' ? { type: 'region' as const, id: finished.id } : pick(eventPoint(event));
-    if (!sameSelection(selection, hit)) selectedVertex = null;
-    selection = hit;
-    formDirty = false;
-    renderChrome();
-    draw();
-    return;
-  }
-  if (finished.kind === 'region' && preview?.kind === 'region') {
-    await saveGeometry(finished.id, preview.geometry, '区域多边形已平移并保存');
-    return;
-  }
-  if (finished.kind === 'vertex' && preview?.kind === 'region') {
-    await saveGeometry(finished.id, preview.geometry, '区域顶点已保存');
-    return;
-  }
-  try {
-    if (finished.kind === 'place' && preview?.kind === 'place') {
-      await api.patchPlace(finished.id, { x: preview.x, y: preview.y });
-      setStatus('地点坐标已保存');
+canvas.addEventListener('pointerup', async (e) => {
+  if (!dragging) return;
+  const wasDrag = dragging;
+  dragging = null;
+  const rect = canvas.getBoundingClientRect();
+  const sx = e.clientX - rect.left;
+  const sy = e.clientY - rect.top;
+
+  if (wasDrag.type === 'node' && wasDrag.moved && wasDrag.nodeId && overworld) {
+    const node = overworld.nodes.find((n) => n.id === wasDrag.nodeId);
+    if (node) {
+      await api.upsertNode({ ...node, x: Math.round(node.x), y: Math.round(node.y) });
+      setStatus(`已移动「${node.name}」`);
     }
-    preview = null;
-    formDirty = false;
-    await reload(false);
-  } catch (error) {
-    preview = null;
-    setStatus(error instanceof Error ? error.message : '拖动保存失败', true);
+    return;
+  }
+
+  if (wasDrag.moved) return;
+
+  if (mode === 'overworld') {
+    const node = findNodeAt(sx, sy);
+    selectedNodeId = node?.id ?? null;
+    renderInspector();
+    draw();
+  } else if (scene) {
+    const tile = findTileAt(sx, sy);
+    if (!tile) return;
+    if (activeBrush && canWrite()) {
+      await api.patchTiles(scene.map.id, activeLayer, [{ x: tile.x, y: tile.y, tile: activeBrush }]);
+      if (activeBrush === 'void') delete scene.layers[activeLayer][tileKey(tile.x, tile.y)];
+      else scene.layers[activeLayer][tileKey(tile.x, tile.y)] = activeBrush;
+      draw();
+      setStatus(`已写入 (${tile.x},${tile.y}) ${TILE_DEFS[activeBrush].name}`);
+      return;
+    }
+    const portal = findPortalAt(tile);
+    if (portal?.targetMapId) {
+      await openScene(portal.targetMapId, true);
+      setStatus(`进入「${scene.map.name}」`);
+      return;
+    }
+    selectedTile = tile;
+    renderInspector();
     draw();
   }
 });
 
-glCanvas.addEventListener('pointercancel', () => {
-  drag = null;
-  preview = null;
-  draw();
+canvas.addEventListener('dblclick', (e) => {
+  if (mode !== 'overworld') return;
+  const rect = canvas.getBoundingClientRect();
+  const node = findNodeAt(e.clientX - rect.left, e.clientY - rect.top);
+  if (node?.targetMapId) {
+    void openScene(node.targetMapId, true);
+  }
 });
 
-glCanvas.addEventListener('dblclick', (event) => {
-  const hit = pick(eventPoint(event));
-  if (hit?.type === 'region') void goto(hit.id);
-});
-
-glCanvas.addEventListener(
+canvas.addEventListener(
   'wheel',
-  (event) => {
-    event.preventDefault();
-    const rect = glCanvas.getBoundingClientRect();
+  (e) => {
+    e.preventDefault();
     const { width, height } = viewSize();
-    const sx = event.clientX - rect.left;
-    const sy = event.clientY - rect.top;
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
     const before = screenToWorld(camera, width, height, sx, sy);
-    const factor = event.deltaY < 0 ? 1.12 : 0.89;
-    camera.zoom = Math.min(400, Math.max(0.02, camera.zoom * factor));
+    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    camera.zoom = Math.max(0.15, Math.min(8, camera.zoom * factor));
     const after = screenToWorld(camera, width, height, sx, sy);
     camera.x += before.x - after.x;
     camera.y += before.y - after.y;
@@ -882,66 +797,63 @@ glCanvas.addEventListener(
   { passive: false },
 );
 
-document.querySelector('#zoom-in')!.addEventListener('click', () => zoomBy(1.2));
-document.querySelector('#zoom-out')!.addEventListener('click', () => zoomBy(1 / 1.2));
-document.querySelector('#grid-toggle')!.addEventListener('click', (event) => {
-  gridVisible = !gridVisible;
-  (event.currentTarget as HTMLButtonElement).textContent = gridVisible ? '隐藏网格' : '显示网格';
+document.querySelector('#back-btn')!.addEventListener('click', () => {
+  const prev = backStack.pop();
+  if (!prev || prev.mode === 'overworld') {
+    void openOverworld(false);
+  } else if (prev.mapId) {
+    void openScene(prev.mapId, false);
+  }
+});
+
+document.querySelector('#refresh-btn')!.addEventListener('click', () => {
+  void reload().then(() => setStatus('已刷新'));
+});
+
+document.querySelector('#fit-btn')!.addEventListener('click', fit);
+document.querySelector('#zoom-in')!.addEventListener('click', () => {
+  camera.zoom = Math.min(8, camera.zoom * 1.2);
   draw();
 });
-
-window.addEventListener('keydown', (event) => {
-  const target = event.target;
-  const interactive = target instanceof HTMLElement && Boolean(target.closest('button,a,input,textarea,select,[contenteditable="true"]'));
-  if (interactive) return;
-  if (event.code === 'Space') {
-    event.preventDefault();
-    spacePanning = true;
-    glCanvas.style.cursor = 'grab';
-  } else if (event.key === 'Delete' || event.key === 'Backspace') {
-    if (selectedVertex) {
-      event.preventDefault();
-      deleteSelectedVertex();
-    }
-  } else if (event.key === '+' || event.key === '=') {
-    event.preventDefault();
-    zoomBy(1.2);
-  } else if (event.key === '-') {
-    event.preventDefault();
-    zoomBy(1 / 1.2);
+document.querySelector('#zoom-out')!.addEventListener('click', () => {
+  camera.zoom = Math.max(0.15, camera.zoom / 1.2);
+  draw();
+});
+document.querySelector('#grid-btn')!.addEventListener('click', () => {
+  gridVisible = !gridVisible;
+  draw();
+});
+document.querySelector('#validate-btn')!.addEventListener('click', async () => {
+  const report = await api.validate();
+  if (report.ok && report.warnings === 0) {
+    setStatus('体检通过：0 错误，0 警告');
+  } else {
+    const lines = report.issues.slice(0, 8).map((i) => `[${i.severity}] ${i.message}`).join('\n');
+    setStatus(`体检：${report.errors} 错误，${report.warnings} 警告\n${lines}`, report.errors > 0);
   }
 });
-window.addEventListener('keyup', (event) => {
-  if (event.code === 'Space') {
-    spacePanning = false;
-    glCanvas.style.cursor = '';
-  }
+
+document.querySelector('#prompt-btn')!.addEventListener('click', async () => {
+  const res = await api.prompt();
+  promptContent.textContent = res.prompt;
+  promptDialog.showModal();
 });
-window.addEventListener('blur', () => {
-  spacePanning = false;
+document.querySelector('#close-prompt-btn')!.addEventListener('click', () => promptDialog.close());
+document.querySelector('#copy-prompt-btn')!.addEventListener('click', async () => {
+  await navigator.clipboard.writeText(promptContent.textContent ?? '');
+  setStatus('已复制制图 AI 提示词');
 });
 
-document.querySelector('#fit')!.addEventListener('click', () => fit());
-document.querySelector('#up')!.addEventListener('click', () => {
-  const crumbsNow = view?.breadcrumb ?? [];
-  const parent = crumbsNow.length > 1 ? crumbsNow[crumbsNow.length - 2].id : null;
-  void goto(parent);
-});
-document.querySelector('#refresh')!.addEventListener('click', () => {
-  formDirty = false;
-  void reload(false).then(() => setStatus('已从数据库重新读取'));
-});
-document.querySelector('#key-button')!.addEventListener('click', () => {
+document.querySelector('#key-btn')!.addEventListener('click', () => {
   keyInput.value = sessionStorage.getItem(KEY_STORAGE) ?? '';
-  dialog.showModal();
+  keyDialog.showModal();
 });
-document.querySelector('#key-close')!.addEventListener('click', () => dialog.close());
+document.querySelector('#key-close')!.addEventListener('click', () => keyDialog.close());
 document.querySelector('#key-clear')!.addEventListener('click', () => {
   sessionStorage.removeItem(KEY_STORAGE);
   scopes = [];
-  dialog.close();
-  setStatus('已清除标签页中的密钥');
-  renderChrome();
+  keyDialog.close();
+  setStatus('已清除访问密码');
 });
 document.querySelector('#key-form')!.addEventListener('submit', async () => {
   sessionStorage.setItem(KEY_STORAGE, keyInput.value.trim());
@@ -949,31 +861,32 @@ document.querySelector('#key-form')!.addEventListener('submit', async () => {
 });
 
 window.addEventListener('resize', resize);
-window.addEventListener('focus', () => {
-  if (!formDirty) void reload(false).catch(() => undefined);
-});
 
 async function boot(): Promise<void> {
   const key = sessionStorage.getItem(KEY_STORAGE) ?? '';
   if (!key) {
     scopes = [];
-    view = null;
-    renderChrome();
-    dialog.showModal();
-    setStatus('先粘贴 API Key。种子命令会在终端打印明文。', true);
+    overworld = null;
+    scene = null;
+    renderCrumbs();
+    renderSceneInfo();
+    renderPalette();
+    renderInspector();
+    keyDialog.showModal();
+    setStatus('请先输入访问密码（或粘贴 API Key）。', true);
     return;
   }
   try {
     const me = await api.me();
     scopes = me.scopes;
-    who.textContent = `${me.name} · ${scopes.join(' · ')}`;
-    await reload(view == null);
-    setStatus(canWrite() ? '可以校正并立即落库' : '当前密钥只读');
+    who.textContent = `${me.name} · ${scopes.join('/')}`;
+    await reload();
+    fit();
+    setStatus(canWrite() ? '已连接（可查看/编辑）' : '已连接（只读）');
   } catch (error) {
     scopes = [];
-    const message = error instanceof ApiError ? error.message : '无法连接';
-    setStatus(message, true);
-    dialog.showModal();
+    setStatus(error instanceof ApiError ? error.message : '无法连接', true);
+    keyDialog.showModal();
   }
 }
 

@@ -1,6 +1,4 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { AppError } from '../domain/errors.js';
-import { RateLimiter } from '../domain/rate-limit.js';
 import { createRuntime } from '../runtime.js';
 import { createMcpServer } from './server.js';
 
@@ -11,17 +9,8 @@ if (!token) {
 }
 
 const runtime = createRuntime();
-const limiter = new RateLimiter(runtime.config.rateLimitPerMin, 60_000);
-const server = createMcpServer(
-  runtime,
-  () => {
-    const actor = runtime.keys.authenticate(token);
-    if (!actor) throw new AppError(401, 'UNAUTHORIZED', 'MCP API Key 无效或已吊销');
-    return actor;
-  },
-  limiter,
-);
+const server = createMcpServer(runtime, token);
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
-console.error('worldview-map MCP 已连接（stdio）');
+console.error('worldview-map v4 MCP 已连接（stdio）');

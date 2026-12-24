@@ -2,6 +2,7 @@ import { defineConfig } from 'vite';
 import { resolve } from 'node:path';
 
 export default defineConfig({
+  base: './',
   root: resolve(__dirname, 'web'),
   build: {
     outDir: resolve(__dirname, 'web/dist'),

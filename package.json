@@ -1,6 +1,6 @@
 {
   "name": "worldview-map",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "description": "虚构世界观地图：Agent 通过 MCP/HTTP 造图，人在 WebGL 画布上查看并轻量校正。共享 SQLite。",
   "type": "module",
   "private": true,
