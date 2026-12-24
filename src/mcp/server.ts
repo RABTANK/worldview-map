@@ -55,8 +55,52 @@ export function createMcpServer(runtime: Runtime, apiKey: string): McpServer {
     }
   };
 
-  server.tool('map_get_cartographer_prompt', '获取制图 AI 完整规范、提示词、34 种瓦片字典与绘图原语说明', {}, async () =>
-    wrap(() => getCartographerPromptPayload()),
+  server.tool('map_get_cartographer_prompt', '获取制图 AI 完整规范、提示词、全部瓦片字典（含自定义砖块）与绘图原语说明', {}, async () =>
+    wrap(() => getCartographerPromptPayload(runtime)),
+  );
+
+  server.tool(
+    'tile_list',
+    '列出全部像素砖块（支持按分组/标签/关键词筛选）',
+    { group: z.string().optional(), tag: z.string().optional(), q: z.string().optional() },
+    async (args) =>
+      wrap(() => ({
+        groups: runtime.tiles.groups(),
+        tiles: runtime.tiles.list(args),
+      })),
+  );
+
+  server.tool(
+    'tile_upsert',
+    '创建或修改像素砖块（支持上传 imageBase64 / data URI、改名、分组、描述、标签，也可覆盖内置砖块）',
+    {
+      id: z.string(),
+      name: z.string().optional(),
+      group: z.string().optional(),
+      description: z.string().optional(),
+      tags: z.array(z.string()).optional(),
+      walkable: z.boolean().optional(),
+      defaultLayer: z.enum(LAYER_KEYS).optional(),
+      color: z.string().optional(),
+      imageBase64: z.string().nullable().optional(),
+      imageMime: z.string().nullable().optional(),
+    },
+    async (args) =>
+      wrap(() => {
+        auth('write');
+        return runtime.tiles.upsert(args);
+      }),
+  );
+
+  server.tool(
+    'tile_delete',
+    '删除自定义像素砖块（内置砖块则还原默认；需 confirm=true）',
+    { id: z.string(), confirm: z.boolean() },
+    async ({ id, confirm }) =>
+      wrap(() => {
+        auth('delete');
+        return runtime.tiles.delete(id, confirm);
+      }),
   );
 
   server.tool('map_get_overworld', '读取顶层点线图（全部节点与连线）', { mapId: z.string().optional() }, async ({ mapId }) =>

@@ -6,6 +6,7 @@ import { openDatabase } from './db/open.js';
 import { runMigrations } from './db/migrate.js';
 import * as schema from './db/schema.js';
 import { KeyService, type DB } from './domain/auth.js';
+import { TileService } from './domain/tiles.js';
 import { WorldService } from './domain/world.js';
 
 export type Runtime = {
@@ -14,6 +15,7 @@ export type Runtime = {
   config: AppConfig;
   world: WorldService;
   keys: KeyService;
+  tiles: TileService;
 };
 
 export function createRuntime(overrides: Partial<AppConfig> = {}): Runtime {
@@ -26,5 +28,6 @@ export function createRuntime(overrides: Partial<AppConfig> = {}): Runtime {
     snapshotLimit: config.snapshotLimit,
   });
   const keys = new KeyService(db);
-  return { sqlite, db, config, world, keys };
+  const tiles = new TileService(db);
+  return { sqlite, db, config, world, keys, tiles };
 }

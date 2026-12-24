@@ -182,7 +182,19 @@ input, textarea, select {
 
 .row { display: flex; gap: 0.35rem; margin-top: 0.5rem; flex-wrap: wrap; align-items: center; }
 
-.layer-tabs { display: flex; gap: 0.25rem; margin-bottom: 0.4rem; flex-wrap: wrap; }
+.layer-tabs, .group-tabs { display: flex; gap: 0.25rem; margin: 0.35rem 0; flex-wrap: wrap; }
+.group-tabs button { font-size: 0.74rem; padding: 0.2rem 0.5rem; }
+#tile-search { margin: 0.2rem 0 0.35rem; font-size: 0.8rem; }
+.tag-chip {
+  display: inline-block;
+  font-size: 0.68rem;
+  padding: 0.08rem 0.35rem;
+  border-radius: 4px;
+  background: #232838;
+  color: #b7c0d6;
+  margin-right: 0.2rem;
+  margin-top: 0.2rem;
+}
 
 .palette {
   display: grid;

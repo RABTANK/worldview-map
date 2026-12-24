@@ -1,6 +1,6 @@
 import './style.css';
 import { fitCamera, screenToWorld, worldToScreen, type Camera } from '../../src/shared/camera.js';
-import { TILE_DEFS, TILE_TYPES, tileKey, type TileType } from '../../src/shared/tiles.js';
+import { tileKey } from '../../src/shared/tiles.js';
 import {
   LAYER_KEYS,
   type EdgeKind,
@@ -11,9 +11,11 @@ import {
   type OverworldView,
   type Portal,
   type Scope,
+  type TileAsset,
+  type TileGroupSummary,
 } from '../../src/shared/types.js';
 import { Api, ApiError } from './api.js';
-import { getTileSprite } from './pixel-sprites.js';
+import { getTileSprite, setOnTileImageReady, syncTileAssets } from './pixel-sprites.js';
 
 const KEY_STORAGE = 'worldview-map-api-key';
 
@@ -34,6 +36,9 @@ const sceneInfo = document.querySelector<HTMLElement>('#scene-info')!;
 const inspector = document.querySelector<HTMLElement>('#inspector')!;
 const paletteSection = document.querySelector<HTMLElement>('#palette-section')!;
 const layerTabs = document.querySelector<HTMLElement>('#layer-tabs')!;
+const groupTabs = document.querySelector<HTMLElement>('#group-tabs')!;
+const tileSearch = document.querySelector<HTMLInputElement>('#tile-search')!;
+const brushMeta = document.querySelector<HTMLElement>('#brush-meta')!;
 const paletteEl = document.querySelector<HTMLElement>('#palette')!;
 const treeEl = document.querySelector<HTMLElement>('#tree')!;
 const statusEl = document.querySelector<HTMLElement>('#status')!;
@@ -42,6 +47,21 @@ const keyDialog = document.querySelector<HTMLDialogElement>('#key-dialog')!;
 const keyInput = document.querySelector<HTMLInputElement>('#key-input')!;
 const promptDialog = document.querySelector<HTMLDialogElement>('#prompt-dialog')!;
 const promptContent = document.querySelector<HTMLElement>('#prompt-content')!;
+
+const tileDialog = document.querySelector<HTMLDialogElement>('#tile-dialog')!;
+const tileForm = document.querySelector<HTMLFormElement>('#tile-form')!;
+const tileDialogTitle = document.querySelector<HTMLElement>('#tile-dialog-title')!;
+const tileIdInput = document.querySelector<HTMLInputElement>('#tile-id')!;
+const tileNameInput = document.querySelector<HTMLInputElement>('#tile-name')!;
+const tileGroupInput = document.querySelector<HTMLInputElement>('#tile-group')!;
+const tileGroupList = document.querySelector<HTMLDataListElement>('#tile-group-list')!;
+const tileDescInput = document.querySelector<HTMLTextAreaElement>('#tile-desc')!;
+const tileTagsInput = document.querySelector<HTMLInputElement>('#tile-tags')!;
+const tileLayerInput = document.querySelector<HTMLSelectElement>('#tile-layer')!;
+const tileColorInput = document.querySelector<HTMLInputElement>('#tile-color')!;
+const tileWalkableInput = document.querySelector<HTMLInputElement>('#tile-walkable')!;
+const tileFileInput = document.querySelector<HTMLInputElement>('#tile-file')!;
+const tileDeleteBtn = document.querySelector<HTMLButtonElement>('#tile-delete-btn')!;
 
 const api = new Api(() => sessionStorage.getItem(KEY_STORAGE) ?? '');
 
@@ -62,7 +82,21 @@ let hoveredTile: { x: number; y: number } | null = null;
 let hoveredPortal: Portal | null = null;
 
 let activeLayer: LayerKey = 'object';
-let activeBrush: TileType | null = null;
+let activeBrush: string | null = null;
+let tileAssets: TileAsset[] = [];
+let tileGroups: TileGroupSummary[] = [];
+let activeGroup = '全部';
+let tileSearchQuery = '';
+let editingTileId: string | null = null;
+
+function tileById(id: string): TileAsset | undefined {
+  return tileAssets.find((t) => t.id === id);
+}
+
+setOnTileImageReady(() => {
+  draw();
+  renderPalette();
+});
 
 let dragging: { type: 'pan' | 'node'; startX: number; startY: number; nodeId?: string; moved: boolean } | null = null;
 
@@ -273,7 +307,7 @@ function drawTilemap(width: number, height: number): void {
       const x = Number(xs);
       const y = Number(ys);
       const pos = worldToScreen(camera, width, height, x * ts, y * ts);
-      const sprite = getTileSprite(tile);
+      const sprite = getTileSprite(tile, tileById(tile)?.color);
       ctx.drawImage(sprite, Math.round(pos.x), Math.round(pos.y), Math.ceil(scaledTs), Math.ceil(scaledTs));
     }
   }
@@ -339,7 +373,7 @@ function drawTilemap(width: number, height: number): void {
   hint.textContent = hoveredPortal
     ? `门：${hoveredPortal.label || hoveredPortal.kind}${hoveredPortal.targetMapId ? '（点击进入）' : '（未连接目标）'}`
     : activeBrush
-      ? `画笔：${TILE_DEFS[activeBrush].name}（${activeLayer} 层） · 点击落子 · 再点当前画笔取消`
+      ? `画笔：${tileById(activeBrush)?.name ?? activeBrush}（${activeLayer} 层） · 点击落子 · 再点当前画笔取消`
       : '像素 RPG 地图 · 点击带边框的门进入下一层 · 拖空白平移 / 滚轮缩放';
 }
 
@@ -416,27 +450,97 @@ function renderPalette(): void {
     layerTabs.append(btn);
   }
 
+  // Group tabs
+  groupTabs.replaceChildren();
+  const groups = [{ group: '全部', count: tileAssets.length }, ...tileGroups];
+  if (activeGroup !== '全部' && !tileGroups.some((g) => g.group === activeGroup)) {
+    activeGroup = '全部';
+  }
+  for (const g of groups) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = `${g.group} (${g.count})`;
+    btn.classList.toggle('active', activeGroup === g.group);
+    btn.addEventListener('click', () => {
+      activeGroup = g.group;
+      renderPalette();
+    });
+    groupTabs.append(btn);
+  }
+
+  // Selected brush metadata card
+  const selectedAsset = activeBrush ? tileById(activeBrush) : undefined;
+  if (selectedAsset) {
+    brushMeta.hidden = false;
+    const tagsHtml = selectedAsset.tags.map((t) => `<span class="tag-chip">#${esc(t)}</span>`).join('');
+    brushMeta.innerHTML = `<div class="row" style="justify-content:space-between;margin:0 0 0.2rem;"><strong>${esc(selectedAsset.name)} <code>${esc(selectedAsset.id)}</code></strong><button type="button" id="edit-brush-btn" style="padding:0.15rem 0.45rem;font-size:0.72rem;">编辑</button></div><div>分组：${esc(selectedAsset.group)} · ${selectedAsset.walkable ? '可通行' : '阻挡'} · 默认 ${esc(selectedAsset.defaultLayer)}${selectedAsset.hasImage ? ' · 自定义图' : ''}</div><div>${esc(selectedAsset.description || '无描述')}</div><div>${tagsHtml}</div>`;
+    brushMeta.querySelector('#edit-brush-btn')?.addEventListener('click', () => openTileDialog(selectedAsset));
+  } else {
+    brushMeta.hidden = true;
+    brushMeta.innerHTML = '';
+  }
+
+  // Filtered tiles
+  const q = tileSearchQuery.trim().toLowerCase();
+  const filtered = tileAssets.filter((t) => {
+    if (activeGroup !== '全部' && t.group !== activeGroup) return false;
+    if (!q) return true;
+    return (
+      t.id.toLowerCase().includes(q) ||
+      t.name.toLowerCase().includes(q) ||
+      t.group.toLowerCase().includes(q) ||
+      t.description.toLowerCase().includes(q) ||
+      t.tags.some((tag) => tag.toLowerCase().includes(q))
+    );
+  });
+
   paletteEl.replaceChildren();
-  for (const type of TILE_TYPES) {
+  for (const asset of filtered) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'swatch';
-    if (activeBrush === type) btn.classList.add('active');
+    btn.title = `${asset.name} (${asset.id})\n分组：${asset.group}\n${asset.description || ''}${asset.tags.length ? '\n标签：' + asset.tags.join(', ') : ''}`;
+    if (activeBrush === asset.id) btn.classList.add('active');
     const icon = document.createElement('canvas');
     icon.width = 16;
     icon.height = 16;
-    icon.getContext('2d')!.drawImage(getTileSprite(type), 0, 0);
+    icon.getContext('2d')!.drawImage(getTileSprite(asset.id, asset.color), 0, 0, 16, 16);
     const label = document.createElement('span');
-    label.textContent = TILE_DEFS[type].name;
+    label.textContent = asset.name;
     btn.append(icon, label);
     btn.addEventListener('click', () => {
-      activeBrush = activeBrush === type ? null : type;
-      activeLayer = TILE_DEFS[type].defaultLayer;
+      activeBrush = activeBrush === asset.id ? null : asset.id;
+      if (activeBrush) activeLayer = asset.defaultLayer;
       renderPalette();
       draw();
     });
     paletteEl.append(btn);
   }
+}
+
+function openTileDialog(asset?: TileAsset): void {
+  editingTileId = asset?.id ?? null;
+  tileDialogTitle.textContent = asset ? `编辑砖块：${asset.name}` : '上传新像素砖块';
+  tileIdInput.value = asset?.id ?? '';
+  tileIdInput.readOnly = Boolean(asset);
+  tileNameInput.value = asset?.name ?? '';
+  tileGroupInput.value = asset?.group ?? (activeGroup !== '全部' ? activeGroup : '自定义');
+  tileDescInput.value = asset?.description ?? '';
+  tileTagsInput.value = asset?.tags.join(', ') ?? '';
+  tileLayerInput.value = asset?.defaultLayer ?? 'object';
+  tileColorInput.value = asset?.color && asset.color.startsWith('#') ? asset.color : '#6b7280';
+  tileWalkableInput.checked = asset?.walkable ?? true;
+  tileFileInput.value = '';
+  tileDeleteBtn.hidden = !asset || (!asset.overridden && asset.builtin);
+  tileDeleteBtn.textContent = asset?.builtin ? '还原默认' : '删除砖块';
+
+  tileGroupList.replaceChildren();
+  for (const g of tileGroups) {
+    const opt = document.createElement('option');
+    opt.value = g.group;
+    tileGroupList.append(opt);
+  }
+  tileDialog.showModal();
 }
 
 function renderInspector(): void {
@@ -592,9 +696,12 @@ function renderInspector(): void {
 }
 
 async function reload(): Promise<void> {
-  const [ow, tr] = await Promise.all([api.overworld(), api.tree()]);
+  const [ow, tr, tl] = await Promise.all([api.overworld(), api.tree(), api.tiles()]);
   overworld = ow;
   treeData = tr.tree;
+  tileAssets = tl.tiles;
+  tileGroups = tl.groups;
+  syncTileAssets(tileAssets);
   if (mode === 'tilemap' && scene) {
     scene = await api.scene(scene.map.id);
   }
@@ -754,7 +861,7 @@ canvas.addEventListener('pointerup', async (e) => {
       if (activeBrush === 'void') delete scene.layers[activeLayer][tileKey(tile.x, tile.y)];
       else scene.layers[activeLayer][tileKey(tile.x, tile.y)] = activeBrush;
       draw();
-      setStatus(`已写入 (${tile.x},${tile.y}) ${TILE_DEFS[activeBrush].name}`);
+      setStatus(`已写入 (${tile.x},${tile.y}) ${tileById(activeBrush)?.name ?? activeBrush}`);
       return;
     }
     const portal = findPortalAt(tile);
@@ -858,6 +965,62 @@ document.querySelector('#key-clear')!.addEventListener('click', () => {
 document.querySelector('#key-form')!.addEventListener('submit', async () => {
   sessionStorage.setItem(KEY_STORAGE, keyInput.value.trim());
   await boot();
+});
+
+tileSearch.addEventListener('input', () => {
+  tileSearchQuery = tileSearch.value;
+  renderPalette();
+});
+document.querySelector('#add-tile-btn')!.addEventListener('click', () => openTileDialog());
+document.querySelector('#tile-cancel-btn')!.addEventListener('click', () => tileDialog.close());
+tileDeleteBtn.addEventListener('click', async () => {
+  if (!editingTileId) return;
+  if (!confirm(`确认删除/还原砖块「${editingTileId}」？`)) return;
+  try {
+    await api.deleteTile(editingTileId);
+    tileDialog.close();
+    await reload();
+    setStatus(`已处理砖块 ${editingTileId}`);
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : '操作失败', true);
+  }
+});
+tileForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    let imageBase64: string | undefined;
+    const file = tileFileInput.files?.[0];
+    if (file) {
+      imageBase64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error('读取图片失败'));
+        reader.readAsDataURL(file);
+      });
+    }
+    const tags = tileTagsInput.value
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const saved = await api.upsertTile({
+      id: tileIdInput.value.trim().toLowerCase(),
+      name: tileNameInput.value.trim(),
+      group: tileGroupInput.value.trim(),
+      description: tileDescInput.value.trim(),
+      tags,
+      defaultLayer: tileLayerInput.value as LayerKey,
+      color: tileColorInput.value,
+      walkable: tileWalkableInput.checked,
+      ...(imageBase64 !== undefined ? { imageBase64 } : {}),
+    });
+    activeBrush = saved.id;
+    activeGroup = saved.group;
+    tileDialog.close();
+    await reload();
+    setStatus(`已保存砖块「${saved.name}」(${saved.id})`);
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : '保存失败', true);
+  }
 });
 
 window.addEventListener('resize', resize);

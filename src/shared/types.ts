@@ -165,3 +165,24 @@ export type AuditLog = {
   snapshotId: string | null;
   createdAt: string;
 };
+
+export type TileAsset = {
+  id: string;
+  name: string;
+  group: string;
+  description: string;
+  tags: string[];
+  walkable: boolean;
+  defaultLayer: LayerKey;
+  color: string;
+  hasImage: boolean;
+  imageUrl: string | null;
+  builtin: boolean;
+  overridden: boolean;
+  updatedAt: string | null;
+};
+
+export type TileGroupSummary = {
+  group: string;
+  count: number;
+};

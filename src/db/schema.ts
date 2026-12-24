@@ -137,6 +137,25 @@ export const snapshots = sqliteTable(
   (table) => [index('snapshots_created_idx').on(table.createdAt)],
 );
 
+export const customTiles = sqliteTable(
+  'custom_tiles',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    groupName: text('group_name').notNull().default('custom'),
+    description: text('description').notNull().default(''),
+    tags: text('tags').notNull().default('[]'),
+    walkable: integer('walkable').notNull().default(1),
+    defaultLayer: text('default_layer').notNull().default('object'),
+    color: text('color').notNull().default('#888888'),
+    imageMime: text('image_mime'),
+    imageBase64: text('image_base64'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [index('custom_tiles_group_idx').on(table.groupName)],
+);
+
 export const auditLogs = sqliteTable(
   'audit_logs',
   {

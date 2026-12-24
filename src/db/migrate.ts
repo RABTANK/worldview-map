@@ -102,6 +102,22 @@ CREATE TABLE IF NOT EXISTS snapshots (
 );
 CREATE INDEX IF NOT EXISTS snapshots_created_idx ON snapshots(created_at);
 
+CREATE TABLE IF NOT EXISTS custom_tiles (
+  id text PRIMARY KEY NOT NULL,
+  name text NOT NULL,
+  group_name text DEFAULT 'custom' NOT NULL,
+  description text DEFAULT '' NOT NULL,
+  tags text DEFAULT '[]' NOT NULL,
+  walkable integer DEFAULT 1 NOT NULL,
+  default_layer text DEFAULT 'object' NOT NULL,
+  color text DEFAULT '#888888' NOT NULL,
+  image_mime text,
+  image_base64 text,
+  created_at text NOT NULL,
+  updated_at text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS custom_tiles_group_idx ON custom_tiles(group_name);
+
 CREATE TABLE IF NOT EXISTS audit_logs (
   id text PRIMARY KEY NOT NULL,
   actor_key_id text,

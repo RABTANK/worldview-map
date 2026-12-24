@@ -1,6 +1,37 @@
 import { TILE_DEFS, type TileType } from '../../src/shared/tiles.js';
+import type { TileAsset } from '../../src/shared/types.js';
 
 const cache = new Map<string, HTMLCanvasElement>();
+const imageCache = new Map<string, { url: string; img: HTMLImageElement; ready: boolean }>();
+let onTileImageReady: (() => void) | null = null;
+
+export function setOnTileImageReady(cb: () => void): void {
+  onTileImageReady = cb;
+}
+
+export function syncTileAssets(assets: TileAsset[]): void {
+  const active = new Set<string>();
+  for (const asset of assets) {
+    active.add(asset.id);
+    if (!asset.hasImage || !asset.imageUrl) {
+      imageCache.delete(asset.id);
+      continue;
+    }
+    const existing = imageCache.get(asset.id);
+    if (existing && existing.url === asset.imageUrl) continue;
+    const img = new Image();
+    const entry = { url: asset.imageUrl, img, ready: false };
+    img.onload = () => {
+      entry.ready = true;
+      onTileImageReady?.();
+    };
+    img.src = asset.imageUrl;
+    imageCache.set(asset.id, entry);
+  }
+  for (const key of [...imageCache.keys()]) {
+    if (!active.has(key)) imageCache.delete(key);
+  }
+}
 
 function px(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, color: string): void {
   ctx.fillStyle = color;
@@ -259,7 +290,9 @@ function drawSprite(ctx: CanvasRenderingContext2D, id: TileType): void {
   }
 }
 
-export function getTileSprite(tileId: string): HTMLCanvasElement {
+export function getTileSprite(tileId: string, fallbackColor?: string): HTMLCanvasElement | HTMLImageElement {
+  const custom = imageCache.get(tileId);
+  if (custom && custom.ready) return custom.img;
   const cached = cache.get(tileId);
   if (cached) return cached;
   const canvas = document.createElement('canvas');
@@ -269,8 +302,10 @@ export function getTileSprite(tileId: string): HTMLCanvasElement {
   if (tileId in TILE_DEFS) {
     drawSprite(ctx, tileId as TileType);
   } else {
-    px(ctx, 0, 0, 16, 16, '#883388');
+    px(ctx, 0, 0, 16, 16, fallbackColor && fallbackColor !== 'transparent' ? fallbackColor : '#883388');
   }
-  cache.set(tileId, canvas);
+  if (tileId in TILE_DEFS) {
+    cache.set(tileId, canvas);
+  }
   return canvas;
 }

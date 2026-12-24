@@ -8,6 +8,8 @@ import type {
   OverworldView,
   Portal,
   Scope,
+  TileAsset,
+  TileGroupSummary,
   ValidationReport,
 } from '../../src/shared/types.js';
 
@@ -94,5 +96,33 @@ export class Api {
 
   validate(): Promise<ValidationReport> {
     return this.request('GET', '/api/validate');
+  }
+
+  tiles(filter?: { group?: string; tag?: string; q?: string }): Promise<{ groups: TileGroupSummary[]; tiles: TileAsset[] }> {
+    const params = new URLSearchParams();
+    if (filter?.group) params.set('group', filter.group);
+    if (filter?.tag) params.set('tag', filter.tag);
+    if (filter?.q) params.set('q', filter.q);
+    const qs = params.toString();
+    return this.request('GET', `/api/tiles${qs ? `?${qs}` : ''}`);
+  }
+
+  upsertTile(body: {
+    id: string;
+    name?: string;
+    group?: string;
+    description?: string;
+    tags?: string[];
+    walkable?: boolean;
+    defaultLayer?: LayerKey;
+    color?: string;
+    imageBase64?: string | null;
+    imageMime?: string | null;
+  }): Promise<TileAsset> {
+    return this.request('POST', '/api/tiles', body);
+  }
+
+  deleteTile(id: string): Promise<{ deleted: string; revertedToBuiltin: boolean }> {
+    return this.request('DELETE', `/api/tiles/${encodeURIComponent(id)}?confirm=true`);
   }
 }

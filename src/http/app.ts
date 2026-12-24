@@ -50,13 +50,17 @@ const DOCS_HTML = `<!DOCTYPE html>
 </body>
 </html>`;
 
-export function getCartographerPromptPayload() {
+export function getCartographerPromptPayload(runtime?: Runtime) {
   let prompt = '';
   try {
     prompt = fs.readFileSync(cartographerDocPath, 'utf-8');
   } catch {
     prompt = '世界观地图 v4 制图规范文档未找到。';
   }
+  const tileList = runtime
+    ? runtime.tiles.list()
+    : TILE_TYPES.map((id) => ({ id, ...TILE_DEFS[id] }));
+  const groups = runtime ? runtime.tiles.groups() : [];
   return {
     version: '4.0.0',
     prompt,
@@ -64,10 +68,8 @@ export function getCartographerPromptPayload() {
     nodeKinds: [...NODE_KINDS],
     edgeKinds: [...EDGE_KINDS],
     portalKinds: [...PORTAL_KINDS],
-    tiles: TILE_TYPES.map((id) => ({
-      id,
-      ...TILE_DEFS[id],
-    })),
+    tileGroups: groups,
+    tiles: tileList,
     paintOps: [
       { op: 'fill_rect', fields: ['layer', 'x', 'y', 'width', 'height', 'tile'] },
       { op: 'stroke_rect', fields: ['layer', 'x', 'y', 'width', 'height', 'tile'] },
@@ -76,8 +78,14 @@ export function getCartographerPromptPayload() {
       { op: 'clear_rect', fields: ['layer', 'x', 'y', 'width', 'height'] },
     ],
     endpoints: {
+      apiIndex: 'GET /api/',
       prompt: 'GET /api/cartographer/prompt',
-      tiles: 'GET /api/cartographer/tiles',
+      tiles: 'GET /api/tiles',
+      tileGroups: 'GET /api/tiles/groups',
+      upsertTile: 'POST /api/tiles',
+      updateTile: 'PATCH /api/tiles/:id',
+      deleteTile: 'DELETE /api/tiles/:id?confirm=true',
+      tileImage: 'GET /api/tiles/:id/image',
       overworld: 'GET /api/overworld',
       upsertNode: 'POST /api/overworld/nodes',
       upsertEdge: 'POST /api/overworld/edges',
@@ -232,11 +240,26 @@ const createKeySchema = z.object({
   scopes: z.array(z.string()).min(1),
 });
 
+const tileUpsertSchema = z.object({
+  id: z.string().min(1).max(64),
+  name: z.string().min(1).max(80).optional(),
+  group: z.string().min(1).max(32).optional(),
+  description: z.string().max(500).optional(),
+  tags: z.array(z.string()).max(12).optional(),
+  walkable: z.boolean().optional(),
+  defaultLayer: z.enum(LAYER_KEYS).optional(),
+  color: z.string().optional(),
+  imageBase64: z.string().nullable().optional(),
+  imageMime: z.string().nullable().optional(),
+});
+
+const tilePatchBodySchema = tileUpsertSchema.omit({ id: true });
+
 function pathnameOf(url: string): string {
   return url.split('?')[0] ?? url;
 }
 
-function isPublic(url: string): boolean {
+function isPublic(method: string, url: string): boolean {
   const pathname = pathnameOf(url);
   if (
     pathname === '/health' ||
@@ -244,8 +267,13 @@ function isPublic(url: string): boolean {
     pathname === '/api/' ||
     pathname === '/api/openapi.json' ||
     pathname === '/api/cartographer/prompt' ||
-    pathname === '/api/cartographer/tiles'
+    pathname === '/api/cartographer/tiles' ||
+    pathname === '/api/tiles/groups' ||
+    /^\/api\/tiles\/[^/]+\/image$/.test(pathname)
   ) {
+    return true;
+  }
+  if ((method === 'GET' || method === 'HEAD') && (pathname === '/api/tiles' || /^\/api\/tiles\/[^/]+$/.test(pathname))) {
     return true;
   }
   if (pathname === '/docs' || pathname.startsWith('/docs/')) return true;
@@ -296,7 +324,7 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   });
 
   app.addHook('preHandler', async (request, reply) => {
-    if (isPublic(request.url)) return;
+    if (isPublic(request.method, request.url)) return;
     const header = request.headers.authorization;
     const bearer = typeof header === 'string' && header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
     const alt = request.headers['x-api-key'];
@@ -350,7 +378,13 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     endpoints: [
       { method: 'GET', path: '/api/', auth: 'public', summary: 'API 目录与 AI 接入说明' },
       { method: 'GET', path: '/api/cartographer/prompt', auth: 'public', summary: '制图 AI 完整规范与提示词' },
-      { method: 'GET', path: '/api/cartographer/tiles', auth: 'public', summary: '34 种 RPG 语义瓦片字典' },
+      { method: 'GET', path: '/api/cartographer/tiles', auth: 'public', summary: '全部可用语义瓦片字典（含自定义砖块）' },
+      { method: 'GET', path: '/api/tiles', auth: 'public', summary: '列出/筛选像素砖块（支持 ?group=&tag=&q=）' },
+      { method: 'GET', path: '/api/tiles/groups', auth: 'public', summary: '砖块分组统计' },
+      { method: 'GET', path: '/api/tiles/:id/image', auth: 'public', summary: '获取自定义砖块图片' },
+      { method: 'POST', path: '/api/tiles', auth: 'write', summary: '创建/上传自定义像素砖块（支持 imageBase64/dataURI、分组、描述、标签）' },
+      { method: 'PATCH', path: '/api/tiles/:id', auth: 'write', summary: '修改砖块（改名、改分组、描述、标签、可通行、替换图片；可覆盖内置砖块）' },
+      { method: 'DELETE', path: '/api/tiles/:id?confirm=true', auth: 'delete', summary: '删除自定义砖块（内置砖块则还原默认）' },
       { method: 'GET', path: '/api/openapi.json', auth: 'public', summary: 'OpenAPI 3.1 契约' },
       { method: 'GET', path: '/health', auth: 'public', summary: '健康检查' },
       { method: 'GET', path: '/api/me', auth: 'read', summary: '当前鉴权身份与权限' },
@@ -383,12 +417,39 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   });
   app.get('/api', apiIndexHandler);
   app.get('/api/', apiIndexHandler);
-  app.get('/api/cartographer/prompt', async () => getCartographerPromptPayload());
+  app.get('/api/cartographer/prompt', async () => getCartographerPromptPayload(options.runtime));
   app.get('/api/cartographer/tiles', async () => ({
     version: '4.0.0',
-    source: 'old-branch procedural 16x16',
-    tiles: TILE_TYPES.map((id) => ({ id, ...TILE_DEFS[id] })),
+    groups: options.runtime.tiles.groups(),
+    tiles: options.runtime.tiles.list(),
   }));
+
+  // Tile / brick asset management
+  app.get('/api/tiles', async (request) => {
+    const q = request.query as { group?: string; tag?: string; q?: string };
+    return {
+      groups: options.runtime.tiles.groups(),
+      tiles: options.runtime.tiles.list(q),
+    };
+  });
+  app.get('/api/tiles/groups', async () => ({ groups: options.runtime.tiles.groups() }));
+  app.get('/api/tiles/:id', async (request) => options.runtime.tiles.get((request.params as { id: string }).id));
+  app.get('/api/tiles/:id/image', async (request, reply) => {
+    const { mime, buffer } = options.runtime.tiles.getImage((request.params as { id: string }).id);
+    return reply.header('cache-control', 'public, max-age=3600').type(mime).send(buffer);
+  });
+  app.post('/api/tiles', async (request, reply) => {
+    const body = parseBody(tileUpsertSchema, request.body);
+    return reply.status(201).send(options.runtime.tiles.upsert(body));
+  });
+  app.patch('/api/tiles/:id', async (request) => {
+    const body = parseBody(tilePatchBodySchema, request.body);
+    return options.runtime.tiles.upsert({ id: (request.params as { id: string }).id, ...body });
+  });
+  app.delete('/api/tiles/:id', async (request) => {
+    const query = request.query as { confirm?: string };
+    return options.runtime.tiles.delete((request.params as { id: string }).id, queryFlag(query.confirm));
+  });
   app.get('/docs', async (_request, reply) => reply.type('text/html; charset=utf-8').send(DOCS_HTML));
   app.get('/docs/init.js', async (_request, reply) => {
     reply.type('application/javascript');
