@@ -149,8 +149,8 @@ const createMapSchema = z.object({
   description: z.string().max(4000).optional(),
   tags: z.array(z.string()).max(12).optional(),
   parentMapId: z.string().nullable().optional(),
-  width: z.number().int().min(4).max(128).optional(),
-  height: z.number().int().min(4).max(128).optional(),
+  width: z.number().int().min(4).max(16384).optional(),
+  height: z.number().int().min(4).max(16384).optional(),
   tileSize: z.number().int().min(8).max(64).optional(),
   tilesetId: z.string().max(64).optional(),
   ambient: z.string().max(32).optional(),
@@ -172,8 +172,8 @@ const paintOpSchema = z.discriminatedUnion('op', [
     layer: z.enum(LAYER_KEYS),
     x: z.number().int(),
     y: z.number().int(),
-    width: z.number().int().min(1).max(128),
-    height: z.number().int().min(1).max(128),
+    width: z.number().int().min(1).max(16384),
+    height: z.number().int().min(1).max(16384),
     tile: z.string().min(1),
   }),
   z.object({
@@ -181,8 +181,8 @@ const paintOpSchema = z.discriminatedUnion('op', [
     layer: z.enum(LAYER_KEYS),
     x: z.number().int(),
     y: z.number().int(),
-    width: z.number().int().min(1).max(128),
-    height: z.number().int().min(1).max(128),
+    width: z.number().int().min(1).max(16384),
+    height: z.number().int().min(1).max(16384),
     tile: z.string().min(1),
   }),
   z.object({
@@ -205,8 +205,8 @@ const paintOpSchema = z.discriminatedUnion('op', [
     layer: z.enum(LAYER_KEYS),
     x: z.number().int(),
     y: z.number().int(),
-    width: z.number().int().min(1).max(128),
-    height: z.number().int().min(1).max(128),
+    width: z.number().int().min(1).max(16384),
+    height: z.number().int().min(1).max(16384),
   }),
 ]);
 

@@ -24,6 +24,7 @@ export const maps = sqliteTable(
     tileSize: integer('tile_size').notNull().default(16),
     tilesetId: text('tileset_id').notNull().default('old-procedural-16'),
     ambient: text('ambient').notNull().default('day'),
+    baseTile: text('base_tile'),
     revision: integer('revision').notNull().default(1),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),

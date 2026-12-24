@@ -59,6 +59,10 @@ function parseJson<T>(raw: string, fallback: T): T {
   }
 }
 
+const MAX_MAP_DIM = 16384;
+const MAX_MATERIALIZED_BASE_CELLS = 65536; // <= 256x256
+const MAX_SINGLE_OP_CELLS = 262144; // guard single fill_rect/clear_rect against OOM
+
 function toMapMeta(row: typeof maps.$inferSelect): MapMeta {
   return {
     id: row.id,
@@ -72,6 +76,7 @@ function toMapMeta(row: typeof maps.$inferSelect): MapMeta {
     tileSize: row.tileSize,
     tilesetId: row.tilesetId,
     ambient: row.ambient,
+    baseTile: row.baseTile ?? null,
     revision: row.revision,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -292,11 +297,12 @@ export class WorldService {
       description: (input.description ?? '').slice(0, 4000),
       tags: '[]',
       parentMapId: null,
-      width: clampCoord(input.width ?? 1000, 200, 10000),
-      height: clampCoord(input.height ?? 700, 200, 10000),
+      width: clampCoord(input.width ?? 1000, 200, MAX_MAP_DIM),
+      height: clampCoord(input.height ?? 700, 200, MAX_MAP_DIM),
       tileSize: 16,
       tilesetId: 'overworld',
       ambient: 'day',
+      baseTile: null,
       revision: 1,
       createdAt: now,
       updatedAt: now,
@@ -515,8 +521,10 @@ export class WorldService {
       throw new AppError(409, 'CONFLICT', `地图 ID 已存在: ${id}`);
     }
     if (input.parentMapId) this.getMapRow(input.parentMapId);
-    const width = clampCoord(input.width ?? 24, 4, 128);
-    const height = clampCoord(input.height ?? 18, 4, 128);
+    const width = clampCoord(input.width ?? 24, 4, MAX_MAP_DIM);
+    const height = clampCoord(input.height ?? 18, 4, MAX_MAP_DIM);
+    const base = input.baseTile ? normalizeTileType(input.baseTile) : null;
+    if (input.baseTile && !base) throw new AppError(400, 'VALIDATION', `未知瓦片类型: ${input.baseTile}`);
     const now = nowIso();
     const row = {
       id,
@@ -530,14 +538,13 @@ export class WorldService {
       tileSize: clampCoord(input.tileSize ?? 16, 8, 64),
       tilesetId: (input.tilesetId ?? 'old-procedural-16').slice(0, 64),
       ambient: (input.ambient ?? 'day').slice(0, 32),
+      baseTile: base,
       revision: 1,
       createdAt: now,
       updatedAt: now,
     };
     this.db.insert(maps).values(row).run();
-    if (input.baseTile) {
-      const base = normalizeTileType(input.baseTile);
-      if (!base) throw new AppError(400, 'VALIDATION', `未知瓦片类型: ${input.baseTile}`);
+    if (base && width * height <= MAX_MATERIALIZED_BASE_CELLS) {
       const ground: Record<string, string> = {};
       for (let y = 0; y < height; y++) {
         for (let x = 0; x < width; x++) {
@@ -626,6 +633,13 @@ export class WorldService {
       for (const op of ops) {
         const layer = assertLayer(op.layer);
         if (op.op === 'fill_rect') {
+          if (op.width * op.height > MAX_SINGLE_OP_CELLS) {
+            throw new AppError(
+              400,
+              'VALIDATION',
+              `单次 fill_rect 面积 (${op.width}×${op.height}) 超过上限 ${MAX_SINGLE_OP_CELLS} 格，请拆分或使用创建地图时的 baseTile`,
+            );
+          }
           for (let y = op.y; y < op.y + op.height; y++) {
             for (let x = op.x; x < op.x + op.width; x++) {
               put(layer, x, y, op.tile);
@@ -660,6 +674,13 @@ export class WorldService {
             put(layer, t.x, t.y, t.tile);
           }
         } else if (op.op === 'clear_rect') {
+          if (op.width * op.height > MAX_SINGLE_OP_CELLS) {
+            throw new AppError(
+              400,
+              'VALIDATION',
+              `单次 clear_rect 面积 (${op.width}×${op.height}) 超过上限 ${MAX_SINGLE_OP_CELLS} 格，请拆分处理`,
+            );
+          }
           for (let y = op.y; y < op.y + op.height; y++) {
             for (let x = op.x; x < op.x + op.width; x++) {
               erase(layer, x, y);
@@ -847,7 +868,7 @@ export class WorldService {
         }
       }
 
-      if (Object.keys(layers.ground).length < m.width * m.height * 0.5) {
+      if (!m.baseTile && m.width * m.height <= 262144 && Object.keys(layers.ground).length < m.width * m.height * 0.5) {
         issues.push({
           severity: 'warning',
           code: 'SPARSE_GROUND',

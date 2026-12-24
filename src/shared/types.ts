@@ -45,6 +45,7 @@ export type MapMeta = {
   tileSize: number;
   tilesetId: string;
   ambient: string;
+  baseTile: string | null;
   revision: number;
   createdAt: string;
   updatedAt: string;

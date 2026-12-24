@@ -134,4 +134,10 @@ CREATE INDEX IF NOT EXISTS audit_created_idx ON audit_logs(created_at);
 
 export function runMigrations(sqlite: Database.Database): void {
   sqlite.exec(SCHEMA_SQL);
+  // Safe additive migration for existing databases (never alters existing rows)
+  try {
+    sqlite.exec('ALTER TABLE maps ADD COLUMN base_tile text');
+  } catch {
+    // Column already exists
+  }
 }

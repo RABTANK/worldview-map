@@ -89,6 +89,59 @@ let activeGroup = '全部';
 let tileSearchQuery = '';
 let editingTileId: string | null = null;
 
+// 64x64 spatial chunk index for fast viewport culling on huge (up to 16k) maps
+const CHUNK_SIZE = 64;
+type ChunkTile = { x: number; y: number; tile: string };
+let sceneChunks: Record<LayerKey, Map<string, ChunkTile[]>> | null = null;
+let sceneChunksRev = -1;
+let sceneChunksMapId = '';
+let drawRafPending = false;
+
+function rebuildSceneChunks(): void {
+  if (!scene) {
+    sceneChunks = null;
+    sceneChunksMapId = '';
+    sceneChunksRev = -1;
+    return;
+  }
+  const built: Record<LayerKey, Map<string, ChunkTile[]>> = {
+    ground: new Map(),
+    decal: new Map(),
+    object: new Map(),
+    overhead: new Map(),
+  };
+  for (const layer of LAYER_KEYS) {
+    const data = scene.layers[layer];
+    for (const [k, tile] of Object.entries(data)) {
+      const comma = k.indexOf(',');
+      if (comma === -1) continue;
+      const x = Number(k.slice(0, comma));
+      const y = Number(k.slice(comma + 1));
+      const cx = Math.floor(x / CHUNK_SIZE);
+      const cy = Math.floor(y / CHUNK_SIZE);
+      const ck = `${cx},${cy}`;
+      let list = built[layer].get(ck);
+      if (!list) {
+        list = [];
+        built[layer].set(ck, list);
+      }
+      list.push({ x, y, tile });
+    }
+  }
+  sceneChunks = built;
+  sceneChunksMapId = scene.map.id;
+  sceneChunksRev = scene.map.revision;
+}
+
+function scheduleDraw(): void {
+  if (drawRafPending) return;
+  drawRafPending = true;
+  requestAnimationFrame(() => {
+    drawRafPending = false;
+    draw();
+  });
+}
+
 function tileById(id: string): TileAsset | undefined {
   return tileAssets.find((t) => t.id === id);
 }
@@ -285,6 +338,9 @@ function drawTilemap(width: number, height: number): void {
   ctx.fillStyle = '#090b10';
   ctx.fillRect(0, 0, width, height);
   if (!scene) return;
+  if (!sceneChunks || sceneChunksMapId !== scene.map.id || sceneChunksRev !== scene.map.revision) {
+    rebuildSceneChunks();
+  }
 
   const ts = scene.map.tileSize;
   const scaledTs = ts * camera.zoom;
@@ -299,32 +355,80 @@ function drawTilemap(width: number, height: number): void {
   ctx.lineWidth = 1;
   ctx.strokeRect(tl.x - 0.5, tl.y - 0.5, br.x - tl.x + 1, br.y - tl.y + 1);
 
+  // Visible tile range (viewport culling)
+  const worldTL = screenToWorld(camera, width, height, 0, 0);
+  const worldBR = screenToWorld(camera, width, height, width, height);
+  const minTx = Math.max(0, Math.floor(worldTL.x / ts) - 1);
+  const maxTx = Math.min(mapW - 1, Math.ceil(worldBR.x / ts) + 1);
+  const minTy = Math.max(0, Math.floor(worldTL.y / ts) - 1);
+  const maxTy = Math.min(mapH - 1, Math.ceil(worldBR.y / ts) + 1);
+
   ctx.imageSmoothingEnabled = false;
-  for (const layer of LAYER_KEYS) {
-    const data = scene.layers[layer];
-    for (const [k, tile] of Object.entries(data)) {
-      const [xs, ys] = k.split(',');
-      const x = Number(xs);
-      const y = Number(ys);
-      const pos = worldToScreen(camera, width, height, x * ts, y * ts);
-      const sprite = getTileSprite(tile, tileById(tile)?.color);
-      ctx.drawImage(sprite, Math.round(pos.x), Math.round(pos.y), Math.ceil(scaledTs), Math.ceil(scaledTs));
+
+  // Lazy baseTile rendering (avoids materializing millions of cells on 16k maps)
+  if (scene.map.baseTile && maxTx >= minTx && maxTy >= minTy) {
+    const baseAsset = tileById(scene.map.baseTile);
+    if (scaledTs < 3) {
+      ctx.fillStyle = baseAsset?.color && baseAsset.color !== 'transparent' ? baseAsset.color : '#2a4a2a';
+      ctx.fillRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+    } else {
+      const sprite = getTileSprite(scene.map.baseTile, baseAsset?.color);
+      const drawW = Math.ceil(scaledTs);
+      const drawH = Math.ceil(scaledTs);
+      for (let y = minTy; y <= maxTy; y++) {
+        const py = Math.round(worldToScreen(camera, width, height, 0, y * ts).y);
+        for (let x = minTx; x <= maxTx; x++) {
+          const px = Math.round(worldToScreen(camera, width, height, x * ts, 0).x);
+          ctx.drawImage(sprite, px, py, drawW, drawH);
+        }
+      }
     }
   }
 
-  if (gridVisible && scaledTs >= 8) {
+  // Only traverse visible 64x64 chunks
+  const minCx = Math.floor(minTx / CHUNK_SIZE);
+  const maxCx = Math.floor(maxTx / CHUNK_SIZE);
+  const minCy = Math.floor(minTy / CHUNK_SIZE);
+  const maxCy = Math.floor(maxTy / CHUNK_SIZE);
+  const drawW = Math.max(1, Math.ceil(scaledTs));
+  const drawH = Math.max(1, Math.ceil(scaledTs));
+
+  if (sceneChunks && maxTx >= minTx && maxTy >= minTy) {
+    for (const layer of LAYER_KEYS) {
+      const layerChunks = sceneChunks[layer];
+      for (let cy = minCy; cy <= maxCy; cy++) {
+        for (let cx = minCx; cx <= maxCx; cx++) {
+          const list = layerChunks.get(`${cx},${cy}`);
+          if (!list) continue;
+          for (const entry of list) {
+            if (entry.x < minTx || entry.x > maxTx || entry.y < minTy || entry.y > maxTy) continue;
+            const pos = worldToScreen(camera, width, height, entry.x * ts, entry.y * ts);
+            if (scaledTs < 2.5) {
+              ctx.fillStyle = tileById(entry.tile)?.color || '#888888';
+              ctx.fillRect(Math.round(pos.x), Math.round(pos.y), drawW, drawH);
+            } else {
+              const sprite = getTileSprite(entry.tile, tileById(entry.tile)?.color);
+              ctx.drawImage(sprite, Math.round(pos.x), Math.round(pos.y), drawW, drawH);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (gridVisible && scaledTs >= 8 && (maxTx - minTx) <= 200 && (maxTy - minTy) <= 200) {
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (let x = 0; x <= mapW; x++) {
+    for (let x = minTx; x <= maxTx + 1; x++) {
       const p = worldToScreen(camera, width, height, x * ts, 0);
-      ctx.moveTo(p.x, tl.y);
-      ctx.lineTo(p.x, br.y);
+      ctx.moveTo(p.x, Math.max(tl.y, 0));
+      ctx.lineTo(p.x, Math.min(br.y, height));
     }
-    for (let y = 0; y <= mapH; y++) {
+    for (let y = minTy; y <= maxTy + 1; y++) {
       const p = worldToScreen(camera, width, height, 0, y * ts);
-      ctx.moveTo(tl.x, p.y);
-      ctx.lineTo(br.x, p.y);
+      ctx.moveTo(Math.max(tl.x, 0), p.y);
+      ctx.lineTo(Math.min(br.x, width), p.y);
     }
     ctx.stroke();
   }
@@ -800,13 +904,13 @@ canvas.addEventListener('pointermove', (e) => {
     if (dragging.type === 'pan') {
       camera.x -= dx / camera.zoom;
       camera.y -= dy / camera.zoom;
-      draw();
+      scheduleDraw();
     } else if (dragging.type === 'node' && dragging.nodeId && overworld) {
       const node = overworld.nodes.find((n) => n.id === dragging!.nodeId);
       if (node) {
         node.x += dx / camera.zoom;
         node.y += dy / camera.zoom;
-        draw();
+        scheduleDraw();
       }
     }
     return;
@@ -825,7 +929,7 @@ canvas.addEventListener('pointermove', (e) => {
     hoveredTile = tile;
     hoveredPortal = findPortalAt(tile);
     canvas.style.cursor = hoveredPortal?.targetMapId ? 'pointer' : activeBrush ? 'crosshair' : 'grab';
-    if (width > 0 && height > 0) draw();
+    if (width > 0 && height > 0) scheduleDraw();
   }
 });
 
@@ -860,6 +964,7 @@ canvas.addEventListener('pointerup', async (e) => {
       await api.patchTiles(scene.map.id, activeLayer, [{ x: tile.x, y: tile.y, tile: activeBrush }]);
       if (activeBrush === 'void') delete scene.layers[activeLayer][tileKey(tile.x, tile.y)];
       else scene.layers[activeLayer][tileKey(tile.x, tile.y)] = activeBrush;
+      rebuildSceneChunks();
       draw();
       setStatus(`已写入 (${tile.x},${tile.y}) ${tileById(activeBrush)?.name ?? activeBrush}`);
       return;
@@ -895,11 +1000,11 @@ canvas.addEventListener(
     const sy = e.clientY - rect.top;
     const before = screenToWorld(camera, width, height, sx, sy);
     const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-    camera.zoom = Math.max(0.15, Math.min(8, camera.zoom * factor));
+    camera.zoom = Math.max(0.005, Math.min(8, camera.zoom * factor));
     const after = screenToWorld(camera, width, height, sx, sy);
     camera.x += before.x - after.x;
     camera.y += before.y - after.y;
-    draw();
+    scheduleDraw();
   },
   { passive: false },
 );
@@ -923,7 +1028,7 @@ document.querySelector('#zoom-in')!.addEventListener('click', () => {
   draw();
 });
 document.querySelector('#zoom-out')!.addEventListener('click', () => {
-  camera.zoom = Math.max(0.15, camera.zoom / 1.2);
+  camera.zoom = Math.max(0.005, camera.zoom / 1.2);
   draw();
 });
 document.querySelector('#grid-btn')!.addEventListener('click', () => {

@@ -88,4 +88,22 @@ describe('worldview-map v4', () => {
 
     await app.close();
   });
+
+  it('creates a 16384x16384 map with lazy baseTile without materializing millions of cells', () => {
+    const rt = createRuntime({ dbPath: ':memory:' });
+    rt.world.createOverworld({ id: 'world_root', name: '世界总览' }, admin);
+    const huge = rt.world.createScene(
+      { id: 'huge_16k', name: '巨型大陆', width: 16384, height: 16384, parentMapId: 'world_root', baseTile: 'grass' },
+      admin,
+    );
+    expect(huge.width).toBe(16384);
+    expect(huge.height).toBe(16384);
+    expect(huge.baseTile).toBe('grass');
+    const sc = rt.world.getScene(huge.id);
+    expect(Object.keys(sc.layers.ground)).toHaveLength(0);
+    const report = rt.world.validate(huge.id);
+    expect(report.ok).toBe(true);
+    expect(report.errors).toBe(0);
+    expect(report.warnings).toBe(0);
+  });
 });
