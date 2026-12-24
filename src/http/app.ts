@@ -240,6 +240,8 @@ function isPublic(url: string): boolean {
   const pathname = pathnameOf(url);
   if (
     pathname === '/health' ||
+    pathname === '/api' ||
+    pathname === '/api/' ||
     pathname === '/api/openapi.json' ||
     pathname === '/api/cartographer/prompt' ||
     pathname === '/api/cartographer/tiles'
@@ -326,6 +328,61 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   // Public endpoints
   app.get('/health', async () => ({ ok: true, service: 'worldview-map', version: '4.0.0' }));
   app.get('/api/openapi.json', async () => openapi);
+
+  const apiIndexHandler = async () => ({
+    service: 'worldview-map',
+    version: '4.0.0',
+    description: '顶层点线图 + 任意深度像素 RPG 瓦片地图（34 种 old 分支瓦片）',
+    auth: {
+      requiredFor: '标记为 read / write / delete / admin 的接口',
+      headers: [
+        'Authorization: Bearer <访问密码或 API Key>',
+        'X-API-Key: <访问密码或 API Key>',
+      ],
+      note: '公开接口无需传密码；写/删/查图需在请求头传入访问密码或对应的 wm_... API Key。',
+    },
+    quickStartForAI: [
+      '1. GET ./api/cartographer/prompt（公开）获取完整制图规范、34 种瓦片与绘图原语',
+      '2. 带密码调用 GET ./api/overworld 与 GET ./api/maps/tree 读取现状',
+      '3. 调用 POST ./api/overworld/nodes、POST ./api/maps、POST ./api/maps/:id/paint、POST ./api/portals 制图',
+      '4. 调用 GET ./api/validate 完成体检（确保 errors === 0）',
+    ],
+    endpoints: [
+      { method: 'GET', path: '/api/', auth: 'public', summary: 'API 目录与 AI 接入说明' },
+      { method: 'GET', path: '/api/cartographer/prompt', auth: 'public', summary: '制图 AI 完整规范与提示词' },
+      { method: 'GET', path: '/api/cartographer/tiles', auth: 'public', summary: '34 种 RPG 语义瓦片字典' },
+      { method: 'GET', path: '/api/openapi.json', auth: 'public', summary: 'OpenAPI 3.1 契约' },
+      { method: 'GET', path: '/health', auth: 'public', summary: '健康检查' },
+      { method: 'GET', path: '/api/me', auth: 'read', summary: '当前鉴权身份与权限' },
+      { method: 'GET', path: '/api/overworld', auth: 'read', summary: '读取顶层点线图（节点与连线）' },
+      { method: 'POST', path: '/api/overworld/nodes', auth: 'write', summary: '创建或更新顶层节点（upsert）' },
+      { method: 'DELETE', path: '/api/overworld/nodes/:id?confirm=true', auth: 'delete', summary: '删除顶层节点' },
+      { method: 'POST', path: '/api/overworld/edges', auth: 'write', summary: '创建或更新顶层连线（upsert）' },
+      { method: 'DELETE', path: '/api/overworld/edges/:id?confirm=true', auth: 'delete', summary: '删除顶层连线' },
+      { method: 'GET', path: '/api/maps', auth: 'read', summary: '列出所有地图' },
+      { method: 'GET', path: '/api/maps/tree', auth: 'read', summary: '读取地图层级树' },
+      { method: 'POST', path: '/api/maps', auth: 'write', summary: '创建像素 RPG 瓦片地图' },
+      { method: 'GET', path: '/api/maps/:id', auth: 'read', summary: '读取像素地图（含 4 图层与 portals）' },
+      { method: 'PATCH', path: '/api/maps/:id', auth: 'write', summary: '更新地图元数据' },
+      { method: 'DELETE', path: '/api/maps/:id?confirm=true', auth: 'delete', summary: '删除地图（自动快照）' },
+      { method: 'POST', path: '/api/maps/:id/paint', auth: 'write', summary: '批量绘图原语（fill_rect/stroke_rect/draw_line/set_tiles/clear_rect）' },
+      { method: 'PATCH', path: '/api/maps/:id/tiles', auth: 'write', summary: '增量修改单图层瓦片' },
+      { method: 'POST', path: '/api/portals', auth: 'write', summary: '创建或更新门/传送门（推荐 createReturnPortal: true）' },
+      { method: 'DELETE', path: '/api/portals/:id?confirm=true', auth: 'delete', summary: '删除门/传送门' },
+      { method: 'GET', path: '/api/validate', auth: 'read', summary: '体检地图完整性（越界/死门/孤立地图）' },
+      { method: 'GET', path: '/api/search?q=...', auth: 'read', summary: '搜索地图/节点/门' },
+      { method: 'GET', path: '/api/snapshots', auth: 'read', summary: '列出快照' },
+      { method: 'POST', path: '/api/snapshots', auth: 'write', summary: '创建手动快照' },
+      { method: 'GET', path: '/api/snapshots/:id', auth: 'read', summary: '快照详情' },
+      { method: 'POST', path: '/api/snapshots/:id/rollback', auth: 'admin', summary: '回滚快照（body: {confirm: true}）' },
+      { method: 'GET', path: '/api/logs', auth: 'read', summary: '审计日志' },
+      { method: 'GET', path: '/api/keys', auth: 'admin', summary: '列出 API Key' },
+      { method: 'POST', path: '/api/keys', auth: 'admin', summary: '签发 API Key' },
+      { method: 'DELETE', path: '/api/keys/:id', auth: 'admin', summary: '吊销 API Key' },
+    ],
+  });
+  app.get('/api', apiIndexHandler);
+  app.get('/api/', apiIndexHandler);
   app.get('/api/cartographer/prompt', async () => getCartographerPromptPayload());
   app.get('/api/cartographer/tiles', async () => ({
     version: '4.0.0',
