@@ -35,6 +35,8 @@ const who = document.querySelector<HTMLElement>('#who')!;
 const sceneInfo = document.querySelector<HTMLElement>('#scene-info')!;
 const inspector = document.querySelector<HTMLElement>('#inspector')!;
 const paletteSection = document.querySelector<HTMLElement>('#palette-section')!;
+const paletteBody = document.querySelector<HTMLElement>('#palette-body')!;
+const brushToggleBtn = document.querySelector<HTMLButtonElement>('#brush-toggle-btn')!;
 const layerTabs = document.querySelector<HTMLElement>('#layer-tabs')!;
 const groupTabs = document.querySelector<HTMLElement>('#group-tabs')!;
 const tileSearch = document.querySelector<HTMLInputElement>('#tile-search')!;
@@ -83,6 +85,7 @@ let hoveredPortal: Portal | null = null;
 
 let activeLayer: LayerKey = 'object';
 let activeBrush: string | null = null;
+let brushMode = false;
 let tileAssets: TileAsset[] = [];
 let tileAssetMap = new Map<string, TileAsset>();
 let tileAssetsLoaded = false;
@@ -604,6 +607,10 @@ function renderTree(): void {
 function renderPalette(): void {
   paletteSection.hidden = mode !== 'tilemap' || !canWrite();
   if (paletteSection.hidden) return;
+  brushToggleBtn.textContent = brushMode ? '关闭画笔' : '开启画笔';
+  brushToggleBtn.classList.toggle('active', brushMode);
+  paletteBody.hidden = !brushMode;
+  if (!brushMode) return;
 
   layerTabs.replaceChildren();
   for (const l of LAYER_KEYS) {
@@ -931,6 +938,8 @@ async function openScene(mapId: string, pushHistory: boolean): Promise<void> {
   mode = 'tilemap';
   selectedNodeId = null;
   selectedTile = null;
+  activeBrush = null;
+  brushMode = false;
   rebuildSceneChunks();
   renderCrumbs();
   renderSceneInfo();
@@ -1095,7 +1104,7 @@ canvas.addEventListener('pointerup', async (e) => {
   } else if (scene) {
     const tile = findTileAt(sx, sy);
     if (!tile) return;
-    if (activeBrush && canWrite()) {
+    if (brushMode && activeBrush && canWrite()) {
       await api.patchTiles(scene.map.id, activeLayer, [{ x: tile.x, y: tile.y, tile: activeBrush }]);
       if (activeBrush === 'void') delete scene.layers[activeLayer][tileKey(tile.x, tile.y)];
       else scene.layers[activeLayer][tileKey(tile.x, tile.y)] = activeBrush;
@@ -1209,6 +1218,13 @@ document.querySelector('#key-clear')!.addEventListener('click', () => {
 document.querySelector('#key-form')!.addEventListener('submit', async () => {
   sessionStorage.setItem(KEY_STORAGE, keyInput.value.trim());
   await boot();
+});
+
+brushToggleBtn.addEventListener('click', () => {
+  brushMode = !brushMode;
+  if (!brushMode) activeBrush = null;
+  renderPalette();
+  draw();
 });
 
 tileSearch.addEventListener('input', () => {

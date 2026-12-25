@@ -48,13 +48,18 @@
         <section id="palette-section" hidden>
           <div class="row" style="justify-content: space-between; margin: 0.75rem 0 0.4rem;">
             <h2 style="margin: 0;">像素砖块画笔</h2>
-            <button type="button" id="add-tile-btn" class="primary">+ 上传砖块</button>
+            <div class="row" style="margin: 0; gap: 0.25rem;">
+              <button type="button" id="brush-toggle-btn">开启画笔</button>
+              <button type="button" id="add-tile-btn" class="primary">+ 上传砖块</button>
+            </div>
           </div>
-          <div class="layer-tabs" id="layer-tabs"></div>
-          <input id="tile-search" type="search" placeholder="搜索名称 / ID / 描述 / 标签..." />
-          <div class="group-tabs" id="group-tabs"></div>
-          <div id="brush-meta" class="info-box" hidden></div>
-          <div id="palette" class="palette"></div>
+          <div id="palette-body" hidden>
+            <div class="layer-tabs" id="layer-tabs"></div>
+            <input id="tile-search" type="search" placeholder="搜索名称 / ID / 描述 / 标签..." />
+            <div class="group-tabs" id="group-tabs"></div>
+            <div id="brush-meta" class="info-box" hidden></div>
+            <div id="palette" class="palette"></div>
+          </div>
         </section>
         <section>
           <h2>世界目录</h2>
