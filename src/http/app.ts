@@ -360,7 +360,7 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   const apiIndexHandler = async () => ({
     service: 'worldview-map',
     version: '4.0.0',
-    description: '顶层点线图 + 任意深度像素 RPG 瓦片地图（34 种 old 分支瓦片）',
+    description: '顶层点线图 + 任意深度像素 RPG 瓦片地图（最大 16384×16384，支持动态扩展砖块库）',
     auth: {
       requiredFor: '标记为 read / write / delete / admin 的接口',
       headers: [
@@ -370,7 +370,8 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       note: '公开接口无需传密码；写/删/查图需在请求头传入访问密码或对应的 wm_... API Key。',
     },
     quickStartForAI: [
-      '1. GET ./api/cartographer/prompt（公开）获取完整制图规范、34 种瓦片与绘图原语',
+      '1. GET ./api/cartographer/prompt（公开）获取完整制图规范与绘图原语',
+      '2. GET ./api/tiles/groups 与 GET ./api/tiles?group=&tag=&q=（公开）查询实时动态砖块库（不写死数量）',
       '2. 带密码调用 GET ./api/overworld 与 GET ./api/maps/tree 读取现状',
       '3. 调用 POST ./api/overworld/nodes、POST ./api/maps、POST ./api/maps/:id/paint、POST ./api/portals 制图',
       '4. 调用 GET ./api/validate 完成体检（确保 errors === 0）',

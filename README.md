@@ -2,9 +2,9 @@
 
 **顶层点线超缩略图 + 任意非顶层像素 RPG 瓦片地图 + 可扩展门/传送门嵌套层级**。
 
-专为 **AI 制图** 设计：默认是**空白世界总览（0 节点 / 0 地图）**，暴露公开的制图规范接口供 AI 直接获取提示词、34 种语义瓦片字典与接口清单后开始绘制定稿。
+专为 **AI 制图** 设计：默认是**空白世界总览（0 节点 / 0 地图）**，暴露公开的制图规范接口供 AI 直接获取提示词、动态砖块字典与接口清单后开始绘制定稿。
 
-- **旧实现**：v2（ECharts）在 `old` 分支；v4 像素瓦片的 34 种语义与风格迁移自 `old/public/js/tile-config.js`。
+- **旧实现**：v2（ECharts）在 `old` 分支；内置基础像素瓦片语义与风格迁移自 `old/public/js/tile-config.js`，并支持通过 API 动态扩展、覆盖、改名、分组与上传图片。
 - **渲染**：纯 **Canvas 2D** 双模式（顶层点线图 + 16×16 像素精灵图缓存，`imageSmoothingEnabled = false`），不依赖 WebGL2。
 - **共享 SQLite**：HTTP API 与 MCP stdio 共用同一个 SQLite（WAL）和 `WorldService`。
 
@@ -26,8 +26,8 @@ npm start
 
 - 规范文档：[docs/CARTOGRAPHER.md](docs/CARTOGRAPHER.md)
 - **公开 HTTP 接口**（无需鉴权）：
-  - `GET /api/cartographer/prompt`：完整制图规范 Markdown + 34 种瓦片字典 + 绘图原语 + 全部接口清单
-  - `GET /api/cartographer/tiles`：34 种 RPG 语义瓦片列表
+  - `GET /api/cartographer/prompt`：完整制图规范 Markdown + 实时动态砖块字典 + 绘图原语 + 全部接口清单
+  - `GET /api/cartographer/tiles` / `GET /api/tiles`：当前实时全部像素砖块列表与分组（支持 `?group=&tag=&q=`）
 - **MCP（stdio）**：
   ```bash
   WORLDVIEW_API_KEY='wm_...' npm run mcp

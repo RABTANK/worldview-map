@@ -314,7 +314,7 @@ function drawOverworld(width: number, height: number): void {
     ctx.fillText('空白世界总览（0 节点 / 0 地图）', width / 2, height / 2 - 20);
     ctx.font = '13px ui-monospace, monospace';
     ctx.fillStyle = '#5c667d';
-    ctx.fillText('AI 可 GET /api/cartographer/prompt 获取制图规范与 34 种像素瓦片字典', width / 2, height / 2 + 12);
+    ctx.fillText('AI 可 GET /api/cartographer/prompt 获取制图规范与实时砖块字典', width / 2, height / 2 + 12);
     hint.textContent = '空白顶层点线图 · 点击右上角「制图规范」查看 AI 接入说明';
     return;
   }
