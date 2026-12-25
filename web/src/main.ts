@@ -202,6 +202,8 @@ setOnTileImageReady(() => {
 });
 
 let dragging: { type: 'pan' | 'node'; startX: number; startY: number; nodeId?: string; moved: boolean } | null = null;
+const activePointers = new Map<number, { x: number; y: number }>();
+let pinchPrevDist: number | null = null;
 
 function canWrite(): boolean {
   return scopes.includes('write') || scopes.includes('admin');
@@ -973,6 +975,14 @@ canvas.addEventListener('pointerdown', (e) => {
   const rect = canvas.getBoundingClientRect();
   const sx = e.clientX - rect.left;
   const sy = e.clientY - rect.top;
+  activePointers.set(e.pointerId, { x: sx, y: sy });
+  canvas.setPointerCapture(e.pointerId);
+  if (activePointers.size === 2) {
+    const pts = [...activePointers.values()];
+    pinchPrevDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    dragging = null;
+    return;
+  }
   if (mode === 'overworld') {
     const node = findNodeAt(sx, sy);
     if (node && canWrite()) {
@@ -983,7 +993,6 @@ canvas.addEventListener('pointerdown', (e) => {
   } else {
     dragging = { type: 'pan', startX: sx, startY: sy, moved: false };
   }
-  canvas.setPointerCapture(e.pointerId);
 });
 
 canvas.addEventListener('pointermove', (e) => {
@@ -991,6 +1000,27 @@ canvas.addEventListener('pointermove', (e) => {
   const sx = e.clientX - rect.left;
   const sy = e.clientY - rect.top;
   const { width, height } = viewSize();
+
+  if (activePointers.has(e.pointerId)) {
+    activePointers.set(e.pointerId, { x: sx, y: sy });
+  }
+  if (activePointers.size === 2) {
+    const pts = [...activePointers.values()];
+    const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    const midX = (pts[0].x + pts[1].x) / 2;
+    const midY = (pts[0].y + pts[1].y) / 2;
+    if (pinchPrevDist && dist > 10) {
+      const before = screenToWorld(camera, width, height, midX, midY);
+      const factor = dist / pinchPrevDist;
+      camera.zoom = Math.max(0.005, Math.min(8, camera.zoom * factor));
+      const after = screenToWorld(camera, width, height, midX, midY);
+      camera.x += before.x - after.x;
+      camera.y += before.y - after.y;
+      scheduleDraw();
+    }
+    pinchPrevDist = dist;
+    return;
+  }
 
   if (dragging) {
     const dx = sx - dragging.startX;
@@ -1030,7 +1060,15 @@ canvas.addEventListener('pointermove', (e) => {
   }
 });
 
+canvas.addEventListener('pointercancel', (e) => {
+  activePointers.delete(e.pointerId);
+  if (activePointers.size < 2) pinchPrevDist = null;
+  dragging = null;
+});
+
 canvas.addEventListener('pointerup', async (e) => {
+  activePointers.delete(e.pointerId);
+  if (activePointers.size < 2) pinchPrevDist = null;
   if (!dragging) return;
   const wasDrag = dragging;
   dragging = null;
@@ -1151,6 +1189,10 @@ document.querySelector('#close-prompt-btn')!.addEventListener('click', () => pro
 document.querySelector('#copy-prompt-btn')!.addEventListener('click', async () => {
   await navigator.clipboard.writeText(promptContent.textContent ?? '');
   setStatus('已复制制图 AI 提示词');
+});
+
+document.querySelector('#panel-toggle-btn')?.addEventListener('click', () => {
+  document.body.classList.toggle('panel-open');
 });
 
 document.querySelector('#key-btn')!.addEventListener('click', () => {
