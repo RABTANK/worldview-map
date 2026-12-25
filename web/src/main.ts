@@ -7,6 +7,7 @@ import {
   type LayerKey,
   type MapScene,
   type MapTreeNode,
+  type OverworldEdge,
   type OverworldNode,
   type OverworldView,
   type Portal,
@@ -15,15 +16,16 @@ import {
   type TileGroupSummary,
 } from '../../src/shared/types.js';
 import { Api, ApiError } from './api.js';
+import { renderMarkdown } from './markdown.js';
 import { getTileSprite, setOnTileImageReady, syncTileAssets } from './pixel-sprites.js';
 
 const KEY_STORAGE = 'worldview-map-api-key';
 
 const EDGE_COLORS: Record<EdgeKind, { color: string; dash: number[]; width: number }> = {
-  road: { color: '#e0b15a', dash: [], width: 3 },
+  road: { color: '#e5b865', dash: [], width: 3 },
   sea: { color: '#6cb8d6', dash: [8, 6], width: 2.5 },
-  trail: { color: '#b58d63', dash: [4, 4], width: 2 },
-  rail: { color: '#c4c7d6', dash: [10, 3], width: 2.5 },
+  trail: { color: '#c49b70', dash: [4, 4], width: 2 },
+  rail: { color: '#c8cbd9', dash: [10, 3], width: 2.5 },
   portal: { color: '#b885f2', dash: [3, 5], width: 2 },
 };
 
@@ -32,23 +34,41 @@ const ctx = canvas.getContext('2d')!;
 const hint = document.querySelector<HTMLParagraphElement>('#hint')!;
 const crumbs = document.querySelector<HTMLElement>('#crumbs')!;
 const who = document.querySelector<HTMLElement>('#who')!;
+const sidePanel = document.querySelector<HTMLElement>('#side-panel')!;
 const sceneInfo = document.querySelector<HTMLElement>('#scene-info')!;
 const inspector = document.querySelector<HTMLElement>('#inspector')!;
-const paletteSection = document.querySelector<HTMLElement>('#palette-section')!;
+const portalListSection = document.querySelector<HTMLElement>('#portal-list-section')!;
+const portalListEl = document.querySelector<HTMLElement>('#portal-list')!;
 const paletteBody = document.querySelector<HTMLElement>('#palette-body')!;
+const paletteOffHint = document.querySelector<HTMLElement>('#palette-off-hint')!;
 const brushToggleBtn = document.querySelector<HTMLButtonElement>('#brush-toggle-btn')!;
 const layerTabs = document.querySelector<HTMLElement>('#layer-tabs')!;
-const groupTabs = document.querySelector<HTMLElement>('#group-tabs')!;
+const groupSelect = document.querySelector<HTMLSelectElement>('#group-select')!;
 const tileSearch = document.querySelector<HTMLInputElement>('#tile-search')!;
 const brushMeta = document.querySelector<HTMLElement>('#brush-meta')!;
 const paletteEl = document.querySelector<HTMLElement>('#palette')!;
 const treeEl = document.querySelector<HTMLElement>('#tree')!;
 const statusEl = document.querySelector<HTMLElement>('#status')!;
+const toastRoot = document.querySelector<HTMLElement>('#toast-root')!;
+const liveRegion = document.querySelector<HTMLElement>('#live-region')!;
+const loadingOverlay = document.querySelector<HTMLElement>('#loading-overlay')!;
+const loadingText = document.querySelector<HTMLElement>('#loading-text')!;
+const validateBadge = document.querySelector<HTMLElement>('#validate-badge')!;
+const panelToggleBtn = document.querySelector<HTMLButtonElement>('#panel-toggle-btn')!;
+const gridBtn = document.querySelector<HTMLButtonElement>('#grid-btn')!;
+const mGridBtn = document.querySelector<HTMLButtonElement>('#m-grid')!;
+const mSegBrowse = document.querySelector<HTMLButtonElement>('#m-seg-browse')!;
+const mSegEdit = document.querySelector<HTMLButtonElement>('#m-seg-edit')!;
 
 const keyDialog = document.querySelector<HTMLDialogElement>('#key-dialog')!;
 const keyInput = document.querySelector<HTMLInputElement>('#key-input')!;
 const promptDialog = document.querySelector<HTMLDialogElement>('#prompt-dialog')!;
 const promptContent = document.querySelector<HTMLElement>('#prompt-content')!;
+const inputDialog = document.querySelector<HTMLDialogElement>('#input-dialog')!;
+const inputForm = document.querySelector<HTMLFormElement>('#input-form')!;
+const inputDialogTitle = document.querySelector<HTMLElement>('#input-dialog-title')!;
+const inputDialogLabel = document.querySelector<HTMLElement>('#input-dialog-label')!;
+const inputDialogField = document.querySelector<HTMLInputElement>('#input-dialog-field')!;
 
 const tileDialog = document.querySelector<HTMLDialogElement>('#tile-dialog')!;
 const tileForm = document.querySelector<HTMLFormElement>('#tile-form')!;
@@ -61,9 +81,22 @@ const tileDescInput = document.querySelector<HTMLTextAreaElement>('#tile-desc')!
 const tileTagsInput = document.querySelector<HTMLInputElement>('#tile-tags')!;
 const tileLayerInput = document.querySelector<HTMLSelectElement>('#tile-layer')!;
 const tileColorInput = document.querySelector<HTMLInputElement>('#tile-color')!;
+const tileColorHex = document.querySelector<HTMLElement>('#tile-color-hex')!;
 const tileWalkableInput = document.querySelector<HTMLInputElement>('#tile-walkable')!;
 const tileFileInput = document.querySelector<HTMLInputElement>('#tile-file')!;
+const tileFileName = document.querySelector<HTMLElement>('#tile-file-name')!;
 const tileDeleteBtn = document.querySelector<HTMLButtonElement>('#tile-delete-btn')!;
+
+const tabButtons = {
+  inspector: document.querySelector<HTMLButtonElement>('#tab-inspector')!,
+  palette: document.querySelector<HTMLButtonElement>('#tab-palette')!,
+  tree: document.querySelector<HTMLButtonElement>('#tab-tree')!,
+};
+const tabPanes = {
+  inspector: document.querySelector<HTMLElement>('#pane-inspector')!,
+  palette: document.querySelector<HTMLElement>('#pane-palette')!,
+  tree: document.querySelector<HTMLElement>('#pane-tree')!,
+};
 
 const api = new Api(() => sessionStorage.getItem(KEY_STORAGE) ?? '');
 
@@ -72,14 +105,17 @@ let mode: 'overworld' | 'tilemap' = 'overworld';
 let overworld: OverworldView | null = null;
 let scene: MapScene | null = null;
 let treeData: MapTreeNode[] = [];
-const backStack: { mode: 'overworld' | 'tilemap'; mapId: string | null }[] = [];
 
 let camera: Camera = { x: 500, y: 350, zoom: 0.9 };
 let gridVisible = true;
+let isLoading = false;
+let rawPromptMarkdown = '';
 
 let selectedNodeId: string | null = null;
+let selectedEdgeId: string | null = null;
 let selectedTile: { x: number; y: number } | null = null;
 let hoveredNodeId: string | null = null;
+let hoveredEdgeId: string | null = null;
 let hoveredTile: { x: number; y: number } | null = null;
 let hoveredPortal: Portal | null = null;
 
@@ -94,7 +130,6 @@ let activeGroup = '全部';
 let tileSearchQuery = '';
 let editingTileId: string | null = null;
 
-// 64x64 spatial chunk index + 1px/tile overview bitmap for 60 FPS on huge maps
 const CHUNK_SIZE = 64;
 type ChunkTile = { x: number; y: number; tile: string };
 let sceneChunks: Record<LayerKey, Map<string, ChunkTile[]>> | null = null;
@@ -103,8 +138,108 @@ let sceneChunksRev = -1;
 let sceneChunksMapId = '';
 let drawRafPending = false;
 
+let dragging: { type: 'pan' | 'node'; startX: number; startY: number; nodeId?: string; moved: boolean } | null = null;
+const activePointers = new Map<number, { x: number; y: number }>();
+let pinchPrevDist: number | null = null;
+
+let inputResolve: ((value: string | null) => void) | null = null;
+
+function canWrite(): boolean {
+  return scopes.includes('write') || scopes.includes('admin');
+}
+
 function tileById(id: string): TileAsset | undefined {
   return tileAssetMap.get(id);
+}
+
+function esc(value: string): string {
+  return value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] ?? c);
+}
+
+function announce(msg: string): void {
+  liveRegion.textContent = '';
+  requestAnimationFrame(() => {
+    liveRegion.textContent = msg;
+  });
+}
+
+function setStatus(msg: string, error = false): void {
+  statusEl.textContent = msg;
+  statusEl.classList.toggle('error', error);
+}
+
+function showToast(msg: string, kind: 'ok' | 'warn' | 'error' = 'ok', retryFn?: () => void): void {
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  const span = document.createElement('span');
+  span.className = 'toast-msg';
+  span.textContent = msg;
+  el.append(span);
+  if (retryFn) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = '重试';
+    btn.addEventListener('click', () => {
+      el.remove();
+      retryFn();
+    });
+    el.append(btn);
+  }
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'icon-close';
+  close.setAttribute('aria-label', '关闭提示');
+  close.textContent = '×';
+  close.addEventListener('click', () => el.remove());
+  el.append(close);
+  toastRoot.append(el);
+  if (!retryFn) {
+    setTimeout(() => el.remove(), kind === 'error' ? 6000 : 3200);
+  }
+}
+
+function setLoading(loading: boolean, label = '正在加载地图…'): void {
+  isLoading = loading;
+  loadingOverlay.hidden = !loading;
+  loadingText.textContent = label;
+  const backBtn = document.querySelector<HTMLButtonElement>('#back-btn');
+  const refreshBtn = document.querySelector<HTMLButtonElement>('#refresh-btn');
+  if (backBtn) backBtn.disabled = loading;
+  if (refreshBtn) refreshBtn.disabled = loading;
+}
+
+function setPanelOpen(open: boolean): void {
+  document.body.classList.toggle('panel-open', open);
+  panelToggleBtn.setAttribute('aria-expanded', String(open));
+  if (open) sidePanel.scrollTop = 0;
+}
+
+function switchTab(tab: 'inspector' | 'palette' | 'tree'): void {
+  for (const key of ['inspector', 'palette', 'tree'] as const) {
+    const active = key === tab;
+    tabButtons[key].classList.toggle('active', active);
+    tabButtons[key].setAttribute('aria-selected', String(active));
+    tabPanes[key].hidden = !active;
+  }
+}
+
+function askText(title: string, label: string, placeholder = ''): Promise<string | null> {
+  return new Promise((resolve) => {
+    inputResolve = resolve;
+    inputDialogTitle.textContent = title;
+    inputDialogLabel.textContent = label;
+    inputDialogField.value = '';
+    inputDialogField.placeholder = placeholder;
+    inputDialog.showModal();
+    inputDialogField.focus();
+  });
+}
+
+function closeInputDialog(val: string | null): void {
+  const res = inputResolve;
+  inputResolve = null;
+  if (inputDialog.open) inputDialog.close();
+  res?.(val);
 }
 
 function parseRgb(hex: string | undefined): [number, number, number] {
@@ -204,23 +339,6 @@ setOnTileImageReady(() => {
   scheduleDraw();
 });
 
-let dragging: { type: 'pan' | 'node'; startX: number; startY: number; nodeId?: string; moved: boolean } | null = null;
-const activePointers = new Map<number, { x: number; y: number }>();
-let pinchPrevDist: number | null = null;
-
-function canWrite(): boolean {
-  return scopes.includes('write') || scopes.includes('admin');
-}
-
-function setStatus(msg: string, error = false): void {
-  statusEl.textContent = msg;
-  statusEl.classList.toggle('error', error);
-}
-
-function esc(value: string): string {
-  return value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] ?? c);
-}
-
 function viewSize(): { width: number; height: number } {
   const rect = canvas.getBoundingClientRect();
   return { width: rect.width, height: rect.height };
@@ -237,9 +355,11 @@ function resize(): void {
 function fit(): void {
   const { width, height } = viewSize();
   if (width < 2 || height < 2) return;
+  const mobileSheetOpen = window.innerWidth <= 900 && document.body.classList.contains('panel-open');
+  const visibleHeight = mobileSheetOpen ? Math.max(160, height - sidePanel.getBoundingClientRect().height) : height;
   if (mode === 'overworld' && overworld) {
     if (overworld.nodes.length === 0) {
-      camera = fitCamera({ minX: 0, minY: 0, maxX: overworld.map.width, maxY: overworld.map.height }, width, height, 40);
+      camera = fitCamera({ minX: 0, minY: 0, maxX: overworld.map.width, maxY: overworld.map.height }, width, visibleHeight, 48);
     } else {
       let minX = Infinity;
       let minY = Infinity;
@@ -252,16 +372,14 @@ function fit(): void {
         maxY = Math.max(maxY, n.y);
       }
       const pad = 120;
-      camera = fitCamera({ minX: minX - pad, minY: minY - pad, maxX: maxX + pad, maxY: maxY + pad }, width, height, 40);
+      camera = fitCamera({ minX: minX - pad, minY: minY - pad, maxX: maxX + pad, maxY: maxY + pad }, width, visibleHeight, 40);
     }
   } else if (mode === 'tilemap' && scene) {
     const ts = scene.map.tileSize;
-    camera = fitCamera(
-      { minX: 0, minY: 0, maxX: scene.map.width * ts, maxY: scene.map.height * ts },
-      width,
-      height,
-      40,
-    );
+    camera = fitCamera({ minX: 0, minY: 0, maxX: scene.map.width * ts, maxY: scene.map.height * ts }, width, visibleHeight, 36);
+  }
+  if (mobileSheetOpen) {
+    camera.y += (height - visibleHeight) / (2 * camera.zoom);
   }
   draw();
 }
@@ -272,12 +390,26 @@ function draw(): void {
   const dpr = canvas.width / width;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.imageSmoothingEnabled = false;
+  if (mode === 'overworld') drawOverworld(width, height);
+  else drawTilemap(width, height);
+}
 
-  if (mode === 'overworld') {
-    drawOverworld(width, height);
-  } else {
-    drawTilemap(width, height);
-  }
+function drawRoundedLabel(text: string, x: number, y: number, font: string, fg: string, bg: string): void {
+  ctx.font = font;
+  const metrics = ctx.measureText(text);
+  const padX = 6;
+  const h = 18;
+  const w = metrics.width + padX * 2;
+  ctx.save();
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.roundRect(x - w / 2, y - h / 2, w, h, 5);
+  ctx.fill();
+  ctx.fillStyle = fg;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, x, y + 0.5);
+  ctx.restore();
 }
 
 function drawOverworld(width: number, height: number): void {
@@ -307,15 +439,15 @@ function drawOverworld(width: number, height: number): void {
   if (!overworld) return;
 
   if (overworld.nodes.length === 0) {
-    ctx.fillStyle = '#7e879d';
+    ctx.fillStyle = '#a2abbd';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.font = '600 18px "PingFang SC", "Microsoft YaHei", sans-serif';
     ctx.fillText('空白世界总览（0 节点 / 0 地图）', width / 2, height / 2 - 20);
     ctx.font = '13px ui-monospace, monospace';
-    ctx.fillStyle = '#5c667d';
+    ctx.fillStyle = '#8b95ab';
     ctx.fillText('AI 可 GET /api/cartographer/prompt 获取制图规范与实时砖块字典', width / 2, height / 2 + 12);
-    hint.textContent = '空白顶层点线图 · 点击右上角「制图规范」查看 AI 接入说明';
+    hint.textContent = '空白顶层点线图 · 点击「制图规范」查看 AI 接入说明';
     return;
   }
 
@@ -327,9 +459,11 @@ function drawOverworld(width: number, height: number): void {
     const b = nodeById.get(edge.toNodeId);
     if (!a || !b) continue;
     const style = EDGE_COLORS[edge.kind] ?? EDGE_COLORS.road;
+    const isSel = edge.id === selectedEdgeId;
+    const isHov = edge.id === hoveredEdgeId;
     ctx.save();
-    ctx.strokeStyle = edge.color ?? style.color;
-    ctx.lineWidth = style.width;
+    ctx.strokeStyle = isSel ? '#ffffff' : isHov ? '#fae0a2' : (edge.color ?? style.color);
+    ctx.lineWidth = style.width + (isSel ? 2.5 : isHov ? 1.5 : 0);
     ctx.setLineDash(style.dash);
     ctx.beginPath();
     const pa = worldToScreen(camera, width, height, a.x, a.y);
@@ -342,28 +476,37 @@ function drawOverworld(width: number, height: number): void {
     ctx.lineTo(pb.x, pb.y);
     ctx.stroke();
     ctx.restore();
+  }
 
-    if (edge.name) {
-      const mid = worldToScreen(camera, width, height, (a.x + b.x) / 2, (a.y + b.y) / 2);
-      ctx.font = '11px "PingFang SC", sans-serif';
-      ctx.fillStyle = '#c8cedc';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(edge.name, mid.x, mid.y - 8);
-    }
+  // Edge labels drawn after lines with rounded opaque backing
+  for (const edge of overworld.edges) {
+    if (!edge.name) continue;
+    const a = nodeById.get(edge.fromNodeId);
+    const b = nodeById.get(edge.toNodeId);
+    if (!a || !b) continue;
+    const mid = worldToScreen(camera, width, height, (a.x + b.x) / 2, (a.y + b.y) / 2);
+    const isHov = edge.id === hoveredEdgeId || edge.id === selectedEdgeId;
+    drawRoundedLabel(
+      edge.name,
+      mid.x,
+      mid.y,
+      isHov ? '600 11px "PingFang SC", sans-serif' : '11px "PingFang SC", sans-serif',
+      isHov ? '#fae0a2' : '#d5dbea',
+      'rgba(11, 14, 20, 0.88)',
+    );
   }
 
   // Nodes
   for (const node of overworld.nodes) {
     const p = worldToScreen(camera, width, height, node.x, node.y);
-    const r = Math.max(8, node.size);
+    const r = Math.max(9, node.size);
     const selected = node.id === selectedNodeId;
     const hovered = node.id === hoveredNodeId;
 
     if (node.targetMapId) {
       ctx.beginPath();
       ctx.arc(p.x, p.y, r + 5, 0, Math.PI * 2);
-      ctx.strokeStyle = selected || hovered ? '#6bc4ad' : 'rgba(107, 196, 173, 0.35)';
+      ctx.strokeStyle = selected || hovered ? '#6fd0b7' : 'rgba(111, 208, 183, 0.42)';
       ctx.lineWidth = 2;
       ctx.stroke();
     }
@@ -372,21 +515,21 @@ function drawOverworld(width: number, height: number): void {
     ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
     ctx.fillStyle = node.color;
     ctx.fill();
-    ctx.strokeStyle = selected ? '#ffffff' : hovered ? '#e0b15a' : '#0b0d14';
+    ctx.strokeStyle = selected ? '#ffffff' : hovered ? '#e5b865' : '#0b0d14';
     ctx.lineWidth = selected ? 3 : 2;
     ctx.stroke();
 
-    ctx.font = 'bold 13px "PingFang SC", "Microsoft YaHei", sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.strokeStyle = 'rgba(11, 13, 20, 0.9)';
-    ctx.lineWidth = 3;
-    ctx.strokeText(node.name, p.x, p.y + r + 5);
-    ctx.fillStyle = '#eef0f5';
-    ctx.fillText(node.name, p.x, p.y + r + 5);
+    drawRoundedLabel(
+      node.name,
+      p.x,
+      p.y + r + 15,
+      'bold 12px "PingFang SC", "Microsoft YaHei", sans-serif',
+      '#f1f3f8',
+      'rgba(11, 14, 20, 0.86)',
+    );
   }
 
-  hint.textContent = '点线图 · 点击节点查看 · 双击带绿圈节点进入像素 RPG 地图 · 拖空白平移 / 滚轮缩放';
+  hint.textContent = '点线图 · 点击节点或连线查看详情 · 双击绿圈节点进入像素地图 · 方向键/WASD 平移，0 适配';
 }
 
 function drawTilemap(width: number, height: number): void {
@@ -401,7 +544,6 @@ function drawTilemap(width: number, height: number): void {
   const scaledTs = ts * camera.zoom;
   const { width: mapW, height: mapH } = scene.map;
 
-  // Map frame backdrop
   const tl = worldToScreen(camera, width, height, 0, 0);
   const br = worldToScreen(camera, width, height, mapW * ts, mapH * ts);
   ctx.fillStyle = '#141720';
@@ -410,7 +552,6 @@ function drawTilemap(width: number, height: number): void {
   ctx.lineWidth = 1;
   ctx.strokeRect(tl.x - 0.5, tl.y - 0.5, br.x - tl.x + 1, br.y - tl.y + 1);
 
-  // Visible tile range (viewport culling)
   const worldTL = screenToWorld(camera, width, height, 0, 0);
   const worldBR = screenToWorld(camera, width, height, width, height);
   const minTx = Math.max(0, Math.floor(worldTL.x / ts) - 1);
@@ -420,7 +561,6 @@ function drawTilemap(width: number, height: number): void {
 
   ctx.imageSmoothingEnabled = false;
 
-  // Fast path: zoomed-out overview bitmap (1 drawImage call instead of 340k!)
   if (scaledTs < 4 && sceneOverview) {
     ctx.drawImage(
       sceneOverview,
@@ -430,7 +570,6 @@ function drawTilemap(width: number, height: number): void {
       Math.max(1, Math.ceil(br.y - tl.y)),
     );
   } else {
-    // Lazy baseTile rendering (avoids materializing millions of cells on 16k maps)
     if (scene.map.baseTile && maxTx >= minTx && maxTy >= minTy) {
       const baseAsset = tileById(scene.map.baseTile);
       if (scaledTs < 3) {
@@ -450,7 +589,6 @@ function drawTilemap(width: number, height: number): void {
       }
     }
 
-    // Only traverse visible 64x64 chunks
     const minCx = Math.floor(minTx / CHUNK_SIZE);
     const maxCx = Math.floor(maxTx / CHUNK_SIZE);
     const minCy = Math.floor(minTy / CHUNK_SIZE);
@@ -483,7 +621,7 @@ function drawTilemap(width: number, height: number): void {
     }
   }
 
-  if (gridVisible && scaledTs >= 8 && (maxTx - minTx) <= 200 && (maxTy - minTy) <= 200) {
+  if (gridVisible && scaledTs >= 8 && maxTx - minTx <= 200 && maxTy - minTy <= 200) {
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -500,52 +638,65 @@ function drawTilemap(width: number, height: number): void {
     ctx.stroke();
   }
 
-  // Portal highlights
+  // Portal highlights + fixed-size pins when zoomed out so doors are always visible!
   for (const portal of scene.portals) {
     const p = worldToScreen(camera, width, height, portal.x * ts, portal.y * ts);
     const pw = portal.width * scaledTs;
     const ph = portal.height * scaledTs;
+    const cx = p.x + pw / 2;
+    const cy = p.y + ph / 2;
     const active = hoveredPortal?.id === portal.id;
-    ctx.save();
-    ctx.strokeStyle = portal.targetMapId ? (active ? '#ffe88a' : '#6bc4ad') : '#e07a5f';
-    ctx.fillStyle = portal.targetMapId ? 'rgba(107, 196, 173, 0.18)' : 'rgba(224, 122, 95, 0.18)';
-    ctx.lineWidth = active ? 3 : 2;
-    ctx.fillRect(p.x, p.y, pw, ph);
-    ctx.strokeRect(p.x + 1, p.y + 1, pw - 2, ph - 2);
-    if (portal.label && (active || scaledTs >= 18)) {
-      ctx.font = 'bold 11px "PingFang SC", sans-serif';
-      const tw = ctx.measureText(portal.label).width;
-      const lx = p.x + pw / 2;
-      const ly = p.y - 10;
-      ctx.fillStyle = 'rgba(12, 15, 22, 0.88)';
-      ctx.fillRect(lx - tw / 2 - 4, ly - 8, tw + 8, 16);
-      ctx.fillStyle = '#eef0f5';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(portal.label, lx, ly);
+    const color = portal.targetMapId ? (active ? '#ffe88a' : '#6fd0b7') : '#f0886d';
+
+    if (scaledTs < 12) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - 8);
+      ctx.lineTo(cx + 8, cy);
+      ctx.lineTo(cx, cy + 8);
+      ctx.lineTo(cx - 8, cy);
+      ctx.closePath();
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.strokeStyle = '#0b0d14';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.restore();
+      if (portal.label) {
+        drawRoundedLabel(portal.label, cx, cy - 16, 'bold 11px "PingFang SC", sans-serif', '#f1f3f8', 'rgba(11,14,20,0.88)');
+      }
+    } else {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.fillStyle = portal.targetMapId ? 'rgba(111, 208, 183, 0.2)' : 'rgba(240, 136, 109, 0.2)';
+      ctx.lineWidth = active ? 3 : 2;
+      ctx.fillRect(p.x, p.y, pw, ph);
+      ctx.strokeRect(p.x + 1, p.y + 1, pw - 2, ph - 2);
+      ctx.restore();
+      if (portal.label && (active || scaledTs >= 18)) {
+        drawRoundedLabel(portal.label, cx, p.y - 11, 'bold 11px "PingFang SC", sans-serif', '#f1f3f8', 'rgba(11,14,20,0.88)');
+      }
     }
-    ctx.restore();
   }
 
-  // Hover / selected tile
   if (hoveredTile) {
     const p = worldToScreen(camera, width, height, hoveredTile.x * ts, hoveredTile.y * ts);
-    ctx.strokeStyle = activeBrush ? '#e0b15a' : '#6bc4ad';
+    ctx.strokeStyle = brushMode && activeBrush ? '#e5b865' : '#6fd0b7';
     ctx.lineWidth = 2;
-    ctx.strokeRect(p.x, p.y, scaledTs, scaledTs);
+    ctx.strokeRect(p.x, p.y, Math.max(4, scaledTs), Math.max(4, scaledTs));
   }
   if (selectedTile) {
     const p = worldToScreen(camera, width, height, selectedTile.x * ts, selectedTile.y * ts);
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = 2;
-    ctx.strokeRect(p.x + 1, p.y + 1, scaledTs - 2, scaledTs - 2);
+    ctx.strokeRect(p.x + 1, p.y + 1, Math.max(4, scaledTs - 2), Math.max(4, scaledTs - 2));
   }
 
   hint.textContent = hoveredPortal
     ? `门：${hoveredPortal.label || hoveredPortal.kind}${hoveredPortal.targetMapId ? '（点击进入）' : '（未连接目标）'}`
-    : activeBrush
-      ? `画笔：${tileById(activeBrush)?.name ?? activeBrush}（${activeLayer} 层） · 点击落子 · 再点当前画笔取消`
-      : '像素 RPG 地图 · 点击带边框的门进入下一层 · 拖空白平移 / 滚轮缩放';
+    : brushMode && activeBrush
+      ? `画笔：${tileById(activeBrush)?.name ?? activeBrush}（${activeLayer} 层） · 点击落子`
+      : '像素 RPG 地图 · 点击门或菱形标记进入下一层 · 方向键/WASD 平移，0 适配';
 }
 
 function renderCrumbs(): void {
@@ -553,9 +704,11 @@ function renderCrumbs(): void {
   const rootBtn = document.createElement('button');
   rootBtn.type = 'button';
   rootBtn.textContent = overworld?.map.name || '世界总览';
-  rootBtn.classList.toggle('active', mode === 'overworld');
+  const rootActive = mode === 'overworld';
+  rootBtn.classList.toggle('active', rootActive);
+  if (rootActive) rootBtn.setAttribute('aria-current', 'location');
   rootBtn.addEventListener('click', () => {
-    void openOverworld(true);
+    void openOverworld();
   });
   crumbs.append(rootBtn);
 
@@ -565,9 +718,11 @@ function renderCrumbs(): void {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.textContent = c.name;
-      btn.classList.toggle('active', c.id === scene.map.id);
+      const active = c.id === scene.map.id;
+      btn.classList.toggle('active', active);
+      if (active) btn.setAttribute('aria-current', 'location');
       btn.addEventListener('click', () => {
-        void openScene(c.id, true);
+        void openScene(c.id);
       });
       crumbs.append(btn);
     }
@@ -576,11 +731,37 @@ function renderCrumbs(): void {
 
 function renderSceneInfo(): void {
   if (mode === 'overworld' && overworld) {
-    sceneInfo.innerHTML = `<strong>${esc(overworld.map.name)}</strong>点线缩略图 · ${overworld.nodes.length} 节点 · ${overworld.edges.length} 连线`;
+    sceneInfo.innerHTML = `<strong>${esc(overworld.map.name)}</strong>点线总览 · ${overworld.nodes.length} 节点 · ${overworld.edges.length} 连线`;
   } else if (mode === 'tilemap' && scene) {
     sceneInfo.innerHTML = `<strong>${esc(scene.map.name)}</strong>${scene.map.width}×${scene.map.height} 像素格 · ${scene.portals.length} 扇门 · rev ${scene.map.revision}`;
   } else {
     sceneInfo.textContent = '未加载';
+  }
+}
+
+function renderPortalList(): void {
+  if (mode !== 'tilemap' || !scene || scene.portals.length === 0) {
+    portalListSection.hidden = true;
+    portalListEl.replaceChildren();
+    return;
+  }
+  portalListSection.hidden = false;
+  portalListEl.replaceChildren();
+  for (const pt of scene.portals) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'tree-item';
+    btn.innerHTML = `<span>${esc(pt.label || pt.kind)}</span><small>(${pt.x},${pt.y})</small>`;
+    btn.addEventListener('click', () => {
+      if (pt.targetMapId) {
+        void openScene(pt.targetMapId);
+      } else {
+        camera.x = pt.x * scene!.map.tileSize;
+        camera.y = pt.y * scene!.map.tileSize;
+        draw();
+      }
+    });
+    portalListEl.append(btn);
   }
 }
 
@@ -590,13 +771,17 @@ function renderTree(): void {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'tree-item';
-    btn.style.paddingLeft = `${0.6 + depth * 0.8}rem`;
+    btn.style.paddingLeft = `${0.6 + depth * 0.75}rem`;
     const active = (mode === 'overworld' && node.kind === 'overworld') || (mode === 'tilemap' && scene?.map.id === node.id);
-    if (active) btn.classList.add('active');
-    btn.innerHTML = `<span>${esc(node.name)}</span><small>${node.kind === 'overworld' ? '点线图' : `${node.width}×${node.height}`}</small>`;
+    if (active) {
+      btn.classList.add('active');
+      btn.setAttribute('aria-current', 'page');
+    }
+    btn.innerHTML = `<span>${esc(node.name)}</span><small>${node.kind === 'overworld' ? '总览' : `${node.width}×${node.height}`}</small>`;
     btn.addEventListener('click', () => {
-      if (node.kind === 'overworld') void openOverworld(true);
-      else void openScene(node.id, true);
+      if (window.innerWidth <= 900) setPanelOpen(false);
+      if (node.kind === 'overworld') void openOverworld();
+      else void openScene(node.id);
     });
     treeEl.append(btn);
     for (const child of node.children) renderNode(child, depth + 1);
@@ -604,27 +789,29 @@ function renderTree(): void {
   for (const r of treeData) renderNode(r, 0);
 }
 
-function syncModePill(): void {
-  const pill = document.querySelector<HTMLButtonElement>('#m-mode-pill');
-  if (!pill) return;
-  if (mode === 'tilemap' && brushMode) {
-    const name = activeBrush ? tileById(activeBrush)?.name ?? activeBrush : '未选砖块';
-    pill.textContent = `画笔：${name}`;
-    pill.classList.add('painting');
-  } else {
-    pill.textContent = '浏览模式';
-    pill.classList.remove('painting');
-  }
+function syncModeControls(): void {
+  const editing = mode === 'tilemap' && brushMode;
+  mSegBrowse.classList.toggle('active', !editing);
+  mSegBrowse.setAttribute('aria-pressed', String(!editing));
+  mSegEdit.classList.toggle('active', editing);
+  mSegEdit.setAttribute('aria-pressed', String(editing));
+  gridBtn.classList.toggle('active', gridVisible);
+  gridBtn.setAttribute('aria-pressed', String(gridVisible));
+  mGridBtn.classList.toggle('active', gridVisible);
+  mGridBtn.setAttribute('aria-pressed', String(gridVisible));
 }
 
 function renderPalette(): void {
-  syncModePill();
-  paletteSection.hidden = mode !== 'tilemap' || !canWrite();
-  if (paletteSection.hidden) return;
+  syncModeControls();
+  const editable = mode === 'tilemap' && canWrite();
+  tabButtons.palette.disabled = !editable;
+  brushToggleBtn.disabled = !editable;
   brushToggleBtn.textContent = brushMode ? '关闭画笔' : '开启画笔';
   brushToggleBtn.classList.toggle('active', brushMode);
-  paletteBody.hidden = !brushMode;
-  if (!brushMode) return;
+  brushToggleBtn.setAttribute('aria-pressed', String(brushMode));
+  paletteBody.hidden = !brushMode || !editable;
+  paletteOffHint.hidden = brushMode && editable;
+  if (!brushMode || !editable) return;
 
   layerTabs.replaceChildren();
   for (const l of LAYER_KEYS) {
@@ -632,6 +819,7 @@ function renderPalette(): void {
     btn.type = 'button';
     btn.textContent = l;
     btn.classList.toggle('active', activeLayer === l);
+    btn.setAttribute('aria-pressed', String(activeLayer === l));
     btn.addEventListener('click', () => {
       activeLayer = l;
       renderPalette();
@@ -639,37 +827,31 @@ function renderPalette(): void {
     layerTabs.append(btn);
   }
 
-  // Group tabs
-  groupTabs.replaceChildren();
+  // Group dropdown (replaces 24-row wrapping tag soup!)
+  groupSelect.replaceChildren();
   const groups = [{ group: '全部', count: tileAssets.length }, ...tileGroups];
   if (activeGroup !== '全部' && !tileGroups.some((g) => g.group === activeGroup)) {
     activeGroup = '全部';
   }
   for (const g of groups) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.textContent = `${g.group} (${g.count})`;
-    btn.classList.toggle('active', activeGroup === g.group);
-    btn.addEventListener('click', () => {
-      activeGroup = g.group;
-      renderPalette();
-    });
-    groupTabs.append(btn);
+    const opt = document.createElement('option');
+    opt.value = g.group;
+    opt.textContent = `${g.group} (${g.count})`;
+    opt.selected = g.group === activeGroup;
+    groupSelect.append(opt);
   }
 
-  // Selected brush metadata card
   const selectedAsset = activeBrush ? tileById(activeBrush) : undefined;
   if (selectedAsset) {
     brushMeta.hidden = false;
     const tagsHtml = selectedAsset.tags.map((t) => `<span class="tag-chip">#${esc(t)}</span>`).join('');
-    brushMeta.innerHTML = `<div class="row" style="justify-content:space-between;margin:0 0 0.2rem;"><strong>${esc(selectedAsset.name)} <code>${esc(selectedAsset.id)}</code></strong><button type="button" id="edit-brush-btn" style="padding:0.15rem 0.45rem;font-size:0.72rem;">编辑</button></div><div>分组：${esc(selectedAsset.group)} · ${selectedAsset.walkable ? '可通行' : '阻挡'} · 默认 ${esc(selectedAsset.defaultLayer)}${selectedAsset.hasImage ? ' · 自定义图' : ''}</div><div>${esc(selectedAsset.description || '无描述')}</div><div>${tagsHtml}</div>`;
+    brushMeta.innerHTML = `<div class="row" style="justify-content:space-between;margin:0 0 0.2rem;"><strong>${esc(selectedAsset.name)}</strong><button type="button" id="edit-brush-btn" style="padding:0.15rem 0.45rem;font-size:0.72rem;">编辑</button></div><div style="font-size:0.74rem;">ID: <code>${esc(selectedAsset.id)}</code> · ${esc(selectedAsset.group)} · ${selectedAsset.walkable ? '可通行' : '阻挡'}</div><div>${esc(selectedAsset.description || '无描述')}</div><div>${tagsHtml}</div>`;
     brushMeta.querySelector('#edit-brush-btn')?.addEventListener('click', () => openTileDialog(selectedAsset));
   } else {
     brushMeta.hidden = true;
     brushMeta.innerHTML = '';
   }
 
-  // Filtered tiles
   const q = tileSearchQuery.trim().toLowerCase();
   const filtered = tileAssets.filter((t) => {
     if (activeGroup !== '全部' && t.group !== activeGroup) return false;
@@ -684,8 +866,8 @@ function renderPalette(): void {
   });
 
   paletteEl.replaceChildren();
-  const MAX_VISIBLE_PALETTE = activeGroup === '全部' && !q ? 120 : 1200;
-  const shown = filtered.slice(0, MAX_VISIBLE_PALETTE);
+  const MAX_VISIBLE = activeGroup === '全部' && !q ? 90 : 500;
+  const shown = filtered.slice(0, MAX_VISIBLE);
   for (const asset of shown) {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -712,7 +894,7 @@ function renderPalette(): void {
     note.className = 'muted';
     note.style.gridColumn = '1 / -1';
     note.style.margin = '0.35rem 0 0';
-    note.textContent = `当前仅显示前 ${shown.length} / ${filtered.length} 个砖块，请点上方分组或输入关键词筛选。`;
+    note.textContent = `显示前 ${shown.length} / ${filtered.length} 个砖块，请切换分组或输入关键词筛选。`;
     paletteEl.append(note);
   }
 }
@@ -727,9 +909,12 @@ function openTileDialog(asset?: TileAsset): void {
   tileDescInput.value = asset?.description ?? '';
   tileTagsInput.value = asset?.tags.join(', ') ?? '';
   tileLayerInput.value = asset?.defaultLayer ?? 'object';
-  tileColorInput.value = asset?.color && asset.color.startsWith('#') ? asset.color : '#6b7280';
+  const colorVal = asset?.color && /^#[0-9a-fA-F]{6}$/.test(asset.color) ? asset.color : '#6b7280';
+  tileColorInput.value = colorVal;
+  tileColorHex.textContent = colorVal;
   tileWalkableInput.checked = asset?.walkable ?? true;
   tileFileInput.value = '';
+  tileFileName.textContent = asset?.hasImage ? '保留当前图片（可重新选择替换）' : '未选择新文件';
   tileDeleteBtn.hidden = !asset || (!asset.overridden && asset.builtin);
   tileDeleteBtn.textContent = asset?.builtin ? '还原默认' : '删除砖块';
 
@@ -745,28 +930,39 @@ function openTileDialog(asset?: TileAsset): void {
 function renderInspector(): void {
   inspector.replaceChildren();
   if (mode === 'overworld') {
+    const edge = overworld?.edges.find((e) => e.id === selectedEdgeId) ?? null;
+    if (edge && overworld) {
+      const from = overworld.nodes.find((n) => n.id === edge.fromNodeId);
+      const to = overworld.nodes.find((n) => n.id === edge.toNodeId);
+      const box = document.createElement('div');
+      box.className = 'info-box';
+      box.innerHTML = `<strong>${esc(edge.name || '未命名连线')}</strong>${esc(from?.name ?? edge.fromNodeId)} ${edge.bidirectional ? '↔' : '→'} ${esc(to?.name ?? edge.toNodeId)}<br/>类型：${esc(edge.kind)}<br/>${esc(edge.description || '无描述')}`;
+      inspector.append(box);
+      return;
+    }
+
     const node = overworld?.nodes.find((n) => n.id === selectedNodeId) ?? null;
     if (!node) {
       const p = document.createElement('p');
       p.className = 'muted';
-      p.textContent = canWrite()
-        ? '点击节点查看详情；或新建一个顶层节点 / 让制图 AI 绘制定稿。'
-        : '点击节点查看详情；双击已绑定地图的节点可进入。';
+      p.textContent = '点击节点或连线查看详情；双击绿圈节点进入像素 RPG 地图。';
       inspector.append(p);
       if (canWrite()) {
         const addBtn = document.createElement('button');
         addBtn.type = 'button';
         addBtn.className = 'primary';
-        addBtn.textContent = '新建节点';
+        addBtn.textContent = '+ 新建顶层节点';
         addBtn.addEventListener('click', async () => {
-          const name = prompt('节点名称：');
+          const name = await askText('新建顶层节点', '节点名称', '例如：森牙集落');
           if (!name) return;
-          const x = Math.round(camera.x);
-          const y = Math.round(camera.y);
-          const created = await api.upsertNode({ name, x, y, kind: 'city' });
-          selectedNodeId = created.id;
-          await reload();
-          setStatus(`已创建节点「${name}」`);
+          try {
+            const created = await api.upsertNode({ name, x: Math.round(camera.x), y: Math.round(camera.y), kind: 'city' });
+            selectedNodeId = created.id;
+            await reload();
+            showToast(`已创建节点「${name}」`, 'ok');
+          } catch (error) {
+            showToast(error instanceof Error ? error.message : '创建失败', 'error');
+          }
         });
         inspector.append(addBtn);
       }
@@ -775,7 +971,7 @@ function renderInspector(): void {
 
     const box = document.createElement('div');
     box.className = 'info-box';
-    box.innerHTML = `<strong>${esc(node.name)}</strong>类型：${node.kind} · 坐标：(${Math.round(node.x)}, ${Math.round(node.y)})<br/>${esc(node.description || '无描述')}`;
+    box.innerHTML = `<strong>${esc(node.name)}</strong>类型：${esc(node.kind)} · 坐标：(${Math.round(node.x)}, ${Math.round(node.y)})<br/>${esc(node.description || '无描述')}`;
     inspector.append(box);
 
     const row = document.createElement('div');
@@ -785,25 +981,28 @@ function renderInspector(): void {
       enterBtn.type = 'button';
       enterBtn.className = 'primary';
       enterBtn.textContent = '进入像素地图';
-      enterBtn.addEventListener('click', () => void openScene(node.targetMapId!, true));
+      enterBtn.addEventListener('click', () => void openScene(node.targetMapId!));
       row.append(enterBtn);
     } else if (canWrite()) {
       const mkBtn = document.createElement('button');
       mkBtn.type = 'button';
       mkBtn.className = 'primary';
-      mkBtn.textContent = '创建并绑定像素地图';
+      mkBtn.textContent = '创建并绑定地图';
       mkBtn.addEventListener('click', async () => {
-        const created = await api.createScene({
-          name: node.name,
-          width: 24,
-          height: 18,
-          parentMapId: overworld!.map.id,
-          baseTile: 'grass',
-        });
-        await api.upsertNode({ ...node, targetMapId: created.id });
-        await reload();
-        await openScene(created.id, true);
-        setStatus(`已创建并进入「${node.name}」`);
+        try {
+          const created = await api.createScene({
+            name: node.name,
+            width: 24,
+            height: 18,
+            parentMapId: overworld!.map.id,
+            baseTile: 'grass',
+          });
+          await api.upsertNode({ ...node, targetMapId: created.id });
+          await openScene(created.id);
+          showToast(`已创建并进入「${node.name}」`, 'ok');
+        } catch (error) {
+          showToast(error instanceof Error ? error.message : '创建失败', 'error');
+        }
       });
       row.append(mkBtn);
     }
@@ -813,10 +1012,14 @@ function renderInspector(): void {
       delBtn.textContent = '删除节点';
       delBtn.addEventListener('click', async () => {
         if (!confirm(`确认删除节点「${node.name}」？`)) return;
-        await api.deleteNode(node.id);
-        selectedNodeId = null;
-        await reload();
-        setStatus('已删除节点');
+        try {
+          await api.deleteNode(node.id);
+          selectedNodeId = null;
+          await reload();
+          showToast('已删除节点', 'ok');
+        } catch (error) {
+          showToast(error instanceof Error ? error.message : '删除失败', 'error');
+        }
       });
       row.append(delBtn);
     }
@@ -825,7 +1028,7 @@ function renderInspector(): void {
     if (!selectedTile) {
       const p = document.createElement('p');
       p.className = 'muted';
-      p.textContent = '点击格子查看图层或门；直接点击带绿框的门即可进入目标地图。';
+      p.textContent = '点击格子查看图层详情，或点击下方「场景传送门」直接跳转。';
       inspector.append(p);
       return;
     }
@@ -846,7 +1049,7 @@ function renderInspector(): void {
       enter.type = 'button';
       enter.className = 'primary';
       enter.textContent = `进入：${portal.label || portal.targetMapId}`;
-      enter.addEventListener('click', () => void openScene(portal.targetMapId!, true));
+      enter.addEventListener('click', () => void openScene(portal.targetMapId!));
       row.append(enter);
     }
     if (portal && canWrite()) {
@@ -854,9 +1057,13 @@ function renderInspector(): void {
       del.type = 'button';
       del.textContent = '删门';
       del.addEventListener('click', async () => {
-        await api.deletePortal(portal.id);
-        await reload();
-        setStatus('已删除门');
+        try {
+          await api.deletePortal(portal.id);
+          await reload();
+          showToast('已删除门', 'ok');
+        } catch (error) {
+          showToast(error instanceof Error ? error.message : '删门失败', 'error');
+        }
       });
       row.append(del);
     }
@@ -865,28 +1072,32 @@ function renderInspector(): void {
       addPortal.type = 'button';
       addPortal.textContent = '在此设门并建新层';
       addPortal.addEventListener('click', async () => {
-        const name = prompt('门通往的新场景名称：');
+        const name = await askText('在此设门并建新层', '新场景名称', '例如：酒馆二楼');
         if (!name) return;
-        const target = await api.createScene({
-          name,
-          width: 16,
-          height: 12,
-          parentMapId: scene!.map.id,
-          baseTile: 'floor',
-        });
-        await api.upsertPortal({
-          sourceMapId: scene!.map.id,
-          x: selectedTile!.x,
-          y: selectedTile!.y,
-          kind: 'door',
-          label: `进入${name}`,
-          targetMapId: target.id,
-          targetX: Math.floor(target.width / 2),
-          targetY: target.height - 2,
-          createReturnPortal: true,
-        });
-        await reload();
-        setStatus(`已创建双向门 -> ${name}`);
+        try {
+          const target = await api.createScene({
+            name,
+            width: 16,
+            height: 12,
+            parentMapId: scene!.map.id,
+            baseTile: 'floor',
+          });
+          await api.upsertPortal({
+            sourceMapId: scene!.map.id,
+            x: selectedTile!.x,
+            y: selectedTile!.y,
+            kind: 'door',
+            label: `进入${name}`,
+            targetMapId: target.id,
+            targetX: Math.floor(target.width / 2),
+            targetY: target.height - 2,
+            createReturnPortal: true,
+          });
+          await reload();
+          showToast(`已创建双向门 → ${name}`, 'ok');
+        } catch (error) {
+          showToast(error instanceof Error ? error.message : '创建门失败', 'error');
+        }
       });
       row.append(addPortal);
     }
@@ -895,72 +1106,109 @@ function renderInspector(): void {
 }
 
 async function reload(forceReloadTiles = false): Promise<void> {
-  const [ow, tr, tl] = await Promise.all([
-    api.overworld(),
-    api.tree(),
-    forceReloadTiles || !tileAssetsLoaded ? api.tiles() : Promise.resolve(null),
-  ]);
-  overworld = ow;
-  treeData = tr.tree;
-  if (tl) {
-    tileAssets = tl.tiles;
-    tileAssetMap = new Map(tileAssets.map((t) => [t.id, t]));
-    tileGroups = tl.groups;
-    tileAssetsLoaded = true;
-    syncTileAssets(tileAssets);
+  try {
+    const [ow, tr, tl] = await Promise.all([
+      api.overworld(),
+      api.tree(),
+      forceReloadTiles || !tileAssetsLoaded ? api.tiles() : Promise.resolve(null),
+    ]);
+    overworld = ow;
+    treeData = tr.tree;
+    if (tl) {
+      tileAssets = tl.tiles;
+      tileAssetMap = new Map(tileAssets.map((t) => [t.id, t]));
+      tileGroups = tl.groups;
+      tileAssetsLoaded = true;
+      syncTileAssets(tileAssets);
+    }
+    if (mode === 'tilemap' && scene) {
+      scene = await api.scene(scene.map.id);
+      rebuildSceneChunks();
+    }
+    renderCrumbs();
+    renderSceneInfo();
+    renderPortalList();
+    renderTree();
+    renderPalette();
+    renderInspector();
+    draw();
+  } catch (error) {
+    const msg = error instanceof ApiError ? error.message : '加载失败';
+    setStatus(msg, true);
+    showToast(msg, 'error', () => void reload(forceReloadTiles));
   }
-  if (mode === 'tilemap' && scene) {
-    scene = await api.scene(scene.map.id);
+}
+
+async function openOverworld(): Promise<void> {
+  if (isLoading) return;
+  setLoading(true, '正在返回世界总览…');
+  try {
+    mode = 'overworld';
+    selectedTile = null;
+    selectedEdgeId = null;
+    hoveredPortal = null;
+    activeBrush = null;
+    brushMode = false;
+    switchTab('inspector');
+    if (window.innerWidth <= 900) setPanelOpen(false);
+    await reload();
+    fit();
+    announce('已回到世界总览点线图');
+  } finally {
+    setLoading(false);
+  }
+}
+
+async function openScene(mapId: string): Promise<void> {
+  if (isLoading) return;
+  setLoading(true, `正在加载地图 ${mapId}…`);
+  try {
+    const [nextScene, tl] = await Promise.all([
+      api.scene(mapId),
+      !tileAssetsLoaded ? api.tiles() : Promise.resolve(null),
+    ]);
+    if (tl) {
+      tileAssets = tl.tiles;
+      tileAssetMap = new Map(tileAssets.map((t) => [t.id, t]));
+      tileGroups = tl.groups;
+      tileAssetsLoaded = true;
+      syncTileAssets(tileAssets);
+    }
+    scene = nextScene;
+    mode = 'tilemap';
+    selectedNodeId = null;
+    selectedEdgeId = null;
+    selectedTile = null;
+    activeBrush = null;
+    brushMode = false;
     rebuildSceneChunks();
+    if (window.innerWidth <= 900) setPanelOpen(false);
+    switchTab('inspector');
+    renderCrumbs();
+    renderSceneInfo();
+    renderPortalList();
+    renderTree();
+    renderPalette();
+    renderInspector();
+    fit();
+    announce(`已进入地图 ${nextScene.map.name}`);
+  } catch (error) {
+    const msg = error instanceof ApiError ? error.message : '加载地图失败';
+    setStatus(msg, true);
+    showToast(msg, 'error', () => void openScene(mapId));
+  } finally {
+    setLoading(false);
   }
-  renderCrumbs();
-  renderSceneInfo();
-  renderTree();
-  renderPalette();
-  renderInspector();
-  draw();
 }
 
-async function openOverworld(pushHistory: boolean): Promise<void> {
-  if (pushHistory && mode === 'tilemap' && scene) {
-    backStack.push({ mode: 'tilemap', mapId: scene.map.id });
+function goParent(): void {
+  if (mode === 'overworld') return;
+  const parentId = scene?.map.parentMapId;
+  if (!parentId || parentId === overworld?.map.id) {
+    void openOverworld();
+  } else {
+    void openScene(parentId);
   }
-  mode = 'overworld';
-  selectedTile = null;
-  hoveredPortal = null;
-  activeBrush = null;
-  await reload();
-  fit();
-}
-
-async function openScene(mapId: string, pushHistory: boolean): Promise<void> {
-  if (pushHistory) {
-    backStack.push({ mode, mapId: scene?.map.id ?? null });
-  }
-  const [nextScene, tl] = await Promise.all([
-    api.scene(mapId),
-    !tileAssetsLoaded ? api.tiles() : Promise.resolve(null),
-  ]);
-  if (tl) {
-    tileAssets = tl.tiles;
-    tileAssetMap = new Map(tileAssets.map((t) => [t.id, t]));
-    tileGroups = tl.groups;
-    tileAssetsLoaded = true;
-    syncTileAssets(tileAssets);
-  }
-  scene = nextScene;
-  mode = 'tilemap';
-  selectedNodeId = null;
-  selectedTile = null;
-  activeBrush = null;
-  brushMode = false;
-  rebuildSceneChunks();
-  renderCrumbs();
-  renderSceneInfo();
-  renderTree();
-  renderPalette();
-  renderInspector();
-  fit();
 }
 
 function findNodeAt(sx: number, sy: number): OverworldNode | null {
@@ -969,7 +1217,33 @@ function findNodeAt(sx: number, sy: number): OverworldNode | null {
   for (let i = overworld.nodes.length - 1; i >= 0; i--) {
     const n = overworld.nodes[i];
     const p = worldToScreen(camera, width, height, n.x, n.y);
-    if (Math.hypot(p.x - sx, p.y - sy) <= Math.max(12, n.size + 4)) return n;
+    if (Math.hypot(p.x - sx, p.y - sy) <= Math.max(13, n.size + 4)) return n;
+  }
+  return null;
+}
+
+function distToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 0.001) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+function findEdgeAt(sx: number, sy: number): OverworldEdge | null {
+  if (!overworld) return null;
+  const { width, height } = viewSize();
+  const nodeById = new Map(overworld.nodes.map((n) => [n.id, n]));
+  for (let i = overworld.edges.length - 1; i >= 0; i--) {
+    const e = overworld.edges[i];
+    const a = nodeById.get(e.fromNodeId);
+    const b = nodeById.get(e.toNodeId);
+    if (!a || !b) continue;
+    const pts = [a, ...e.waypoints, b].map((pt) => worldToScreen(camera, width, height, pt.x, pt.y));
+    for (let j = 0; j < pts.length - 1; j++) {
+      if (distToSegment(sx, sy, pts[j].x, pts[j].y, pts[j + 1].x, pts[j + 1].y) <= 8) return e;
+    }
   }
   return null;
 }
@@ -985,13 +1259,19 @@ function findTileAt(sx: number, sy: number): { x: number; y: number } | null {
   return { x, y };
 }
 
-function findPortalAt(tile: { x: number; y: number } | null): Portal | null {
-  if (!scene || !tile) return null;
-  return (
-    scene.portals.find(
-      (pt) => tile.x >= pt.x && tile.x < pt.x + pt.width && tile.y >= pt.y && tile.y < pt.y + pt.height,
-    ) ?? null
-  );
+function findPortalAt(sx: number, sy: number, tile: { x: number; y: number } | null): Portal | null {
+  if (!scene) return null;
+  const ts = scene.map.tileSize;
+  const scaledTs = ts * camera.zoom;
+  if (scaledTs < 12) {
+    const { width, height } = viewSize();
+    for (const pt of scene.portals) {
+      const p = worldToScreen(camera, width, height, (pt.x + pt.width / 2) * ts, (pt.y + pt.height / 2) * ts);
+      if (Math.hypot(p.x - sx, p.y - sy) <= 12) return pt;
+    }
+  }
+  if (!tile) return null;
+  return scene.portals.find((pt) => tile.x >= pt.x && tile.x < pt.x + pt.width && tile.y >= pt.y && tile.y < pt.y + pt.height) ?? null;
 }
 
 canvas.addEventListener('pointerdown', (e) => {
@@ -1008,11 +1288,7 @@ canvas.addEventListener('pointerdown', (e) => {
   }
   if (mode === 'overworld') {
     const node = findNodeAt(sx, sy);
-    if (node && canWrite()) {
-      dragging = { type: 'node', startX: sx, startY: sy, nodeId: node.id, moved: false };
-    } else {
-      dragging = { type: 'pan', startX: sx, startY: sy, moved: false };
-    }
+    dragging = node && canWrite() ? { type: 'node', startX: sx, startY: sy, nodeId: node.id, moved: false } : { type: 'pan', startX: sx, startY: sy, moved: false };
   } else {
     dragging = { type: 'pan', startX: sx, startY: sy, moved: false };
   }
@@ -1034,8 +1310,7 @@ canvas.addEventListener('pointermove', (e) => {
     const midY = (pts[0].y + pts[1].y) / 2;
     if (pinchPrevDist && dist > 10) {
       const before = screenToWorld(camera, width, height, midX, midY);
-      const factor = dist / pinchPrevDist;
-      camera.zoom = Math.max(0.005, Math.min(8, camera.zoom * factor));
+      camera.zoom = Math.max(0.005, Math.min(8, camera.zoom * (dist / pinchPrevDist)));
       const after = screenToWorld(camera, width, height, midX, midY);
       camera.x += before.x - after.x;
       camera.y += before.y - after.y;
@@ -1068,17 +1343,20 @@ canvas.addEventListener('pointermove', (e) => {
 
   if (mode === 'overworld') {
     const node = findNodeAt(sx, sy);
-    const next = node?.id ?? null;
-    if (next !== hoveredNodeId) {
-      hoveredNodeId = next;
-      canvas.style.cursor = node ? 'pointer' : 'grab';
-      draw();
+    const edge = node ? null : findEdgeAt(sx, sy);
+    const nextNode = node?.id ?? null;
+    const nextEdge = edge?.id ?? null;
+    if (nextNode !== hoveredNodeId || nextEdge !== hoveredEdgeId) {
+      hoveredNodeId = nextNode;
+      hoveredEdgeId = nextEdge;
+      canvas.style.cursor = node || edge ? 'pointer' : 'grab';
+      scheduleDraw();
     }
   } else {
     const tile = findTileAt(sx, sy);
     hoveredTile = tile;
-    hoveredPortal = findPortalAt(tile);
-    canvas.style.cursor = hoveredPortal?.targetMapId ? 'pointer' : activeBrush ? 'crosshair' : 'grab';
+    hoveredPortal = findPortalAt(sx, sy, tile);
+    canvas.style.cursor = hoveredPortal?.targetMapId ? 'pointer' : brushMode && activeBrush ? 'crosshair' : 'grab';
     if (width > 0 && height > 0) scheduleDraw();
   }
 });
@@ -1102,8 +1380,12 @@ canvas.addEventListener('pointerup', async (e) => {
   if (wasDrag.type === 'node' && wasDrag.moved && wasDrag.nodeId && overworld) {
     const node = overworld.nodes.find((n) => n.id === wasDrag.nodeId);
     if (node) {
-      await api.upsertNode({ ...node, x: Math.round(node.x), y: Math.round(node.y) });
-      setStatus(`已移动「${node.name}」`);
+      try {
+        await api.upsertNode({ ...node, x: Math.round(node.x), y: Math.round(node.y) });
+        showToast(`已移动「${node.name}」`, 'ok');
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : '移动失败', 'error');
+      }
     }
     return;
   }
@@ -1112,28 +1394,48 @@ canvas.addEventListener('pointerup', async (e) => {
 
   if (mode === 'overworld') {
     const node = findNodeAt(sx, sy);
-    selectedNodeId = node?.id ?? null;
+    if (node) {
+      selectedNodeId = node.id;
+      selectedEdgeId = null;
+      switchTab('inspector');
+      announce(`已选中节点 ${node.name}`);
+      renderInspector();
+      draw();
+      return;
+    }
+    const edge = findEdgeAt(sx, sy);
+    selectedNodeId = null;
+    selectedEdgeId = edge?.id ?? null;
+    if (edge) {
+      switchTab('inspector');
+      announce(`已选中连线 ${edge.name || edge.kind}`);
+    }
     renderInspector();
     draw();
   } else if (scene) {
     const tile = findTileAt(sx, sy);
-    if (!tile) return;
-    if (brushMode && activeBrush && canWrite()) {
-      await api.patchTiles(scene.map.id, activeLayer, [{ x: tile.x, y: tile.y, tile: activeBrush }]);
-      if (activeBrush === 'void') delete scene.layers[activeLayer][tileKey(tile.x, tile.y)];
-      else scene.layers[activeLayer][tileKey(tile.x, tile.y)] = activeBrush;
-      rebuildSceneChunks();
-      draw();
-      setStatus(`已写入 (${tile.x},${tile.y}) ${tileById(activeBrush)?.name ?? activeBrush}`);
+    const portal = findPortalAt(sx, sy, tile);
+    if (portal?.targetMapId && !brushMode) {
+      await openScene(portal.targetMapId);
       return;
     }
-    const portal = findPortalAt(tile);
-    if (portal?.targetMapId) {
-      await openScene(portal.targetMapId, true);
-      setStatus(`进入「${scene.map.name}」`);
+    if (!tile) return;
+    if (brushMode && activeBrush && canWrite()) {
+      try {
+        await api.patchTiles(scene.map.id, activeLayer, [{ x: tile.x, y: tile.y, tile: activeBrush }]);
+        if (activeBrush === 'void') delete scene.layers[activeLayer][tileKey(tile.x, tile.y)];
+        else scene.layers[activeLayer][tileKey(tile.x, tile.y)] = activeBrush;
+        rebuildSceneChunks();
+        draw();
+        setStatus(`已写入 (${tile.x},${tile.y}) ${tileById(activeBrush)?.name ?? activeBrush}`);
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : '写入失败', 'error');
+      }
       return;
     }
     selectedTile = tile;
+    switchTab('inspector');
+    announce(`已选中格子 ${tile.x}, ${tile.y}`);
     renderInspector();
     draw();
   }
@@ -1143,9 +1445,7 @@ canvas.addEventListener('dblclick', (e) => {
   if (mode !== 'overworld') return;
   const rect = canvas.getBoundingClientRect();
   const node = findNodeAt(e.clientX - rect.left, e.clientY - rect.top);
-  if (node?.targetMapId) {
-    void openScene(node.targetMapId, true);
-  }
+  if (node?.targetMapId) void openScene(node.targetMapId);
 });
 
 canvas.addEventListener(
@@ -1157,8 +1457,7 @@ canvas.addEventListener(
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     const before = screenToWorld(camera, width, height, sx, sy);
-    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-    camera.zoom = Math.max(0.005, Math.min(8, camera.zoom * factor));
+    camera.zoom = Math.max(0.005, Math.min(8, camera.zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
     const after = screenToWorld(camera, width, height, sx, sy);
     camera.x += before.x - after.x;
     camera.y += before.y - after.y;
@@ -1167,62 +1466,109 @@ canvas.addEventListener(
   { passive: false },
 );
 
-document.querySelector('#back-btn')!.addEventListener('click', () => {
-  const prev = backStack.pop();
-  if (!prev || prev.mode === 'overworld') {
-    void openOverworld(false);
-  } else if (prev.mapId) {
-    void openScene(prev.mapId, false);
+// Keyboard navigation on focused canvas (WCAG)
+canvas.addEventListener('keydown', (e) => {
+  const step = 64 / Math.max(camera.zoom, 0.05);
+  if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
+    e.preventDefault();
+    camera.x -= step;
+    scheduleDraw();
+  } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
+    e.preventDefault();
+    camera.x += step;
+    scheduleDraw();
+  } else if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') {
+    e.preventDefault();
+    camera.y -= step;
+    scheduleDraw();
+  } else if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') {
+    e.preventDefault();
+    camera.y += step;
+    scheduleDraw();
+  } else if (e.key === '+' || e.key === '=') {
+    e.preventDefault();
+    camera.zoom = Math.min(8, camera.zoom * 1.2);
+    scheduleDraw();
+  } else if (e.key === '-') {
+    e.preventDefault();
+    camera.zoom = Math.max(0.005, camera.zoom / 1.2);
+    scheduleDraw();
+  } else if (e.key === '0') {
+    e.preventDefault();
+    fit();
   }
 });
 
-document.querySelector('#refresh-btn')!.addEventListener('click', () => {
-  void reload(true).then(() => setStatus('已刷新'));
-});
+// Tab switching
+tabButtons.inspector.addEventListener('click', () => switchTab('inspector'));
+tabButtons.palette.addEventListener('click', () => switchTab('palette'));
+tabButtons.tree.addEventListener('click', () => switchTab('tree'));
 
+// Top & mobile controls
+document.querySelector('#back-btn')!.addEventListener('click', goParent);
+document.querySelector('#refresh-btn')!.addEventListener('click', () => void reload(true).then(() => showToast('已刷新数据', 'ok')));
 document.querySelector('#fit-btn')!.addEventListener('click', fit);
 document.querySelector('#zoom-in')!.addEventListener('click', () => {
-  camera.zoom = Math.min(8, camera.zoom * 1.2);
+  camera.zoom = Math.min(8, camera.zoom * 1.25);
   draw();
 });
 document.querySelector('#zoom-out')!.addEventListener('click', () => {
-  camera.zoom = Math.max(0.005, camera.zoom / 1.2);
+  camera.zoom = Math.max(0.005, camera.zoom / 1.25);
   draw();
 });
-document.querySelector('#grid-btn')!.addEventListener('click', () => {
+const toggleGrid = () => {
   gridVisible = !gridVisible;
+  syncModeControls();
   draw();
-});
-document.querySelector('#validate-btn')!.addEventListener('click', async () => {
-  const report = await api.validate();
-  if (report.ok && report.warnings === 0) {
-    setStatus('体检通过：0 错误，0 警告');
-  } else {
-    const lines = report.issues.slice(0, 8).map((i) => `[${i.severity}] ${i.message}`).join('\n');
-    setStatus(`体检：${report.errors} 错误，${report.warnings} 警告\n${lines}`, report.errors > 0);
-  }
-});
+};
+gridBtn.addEventListener('click', toggleGrid);
+mGridBtn.addEventListener('click', toggleGrid);
 
-document.querySelector('#prompt-btn')!.addEventListener('click', async () => {
-  const res = await api.prompt();
-  promptContent.textContent = res.prompt;
-  promptDialog.showModal();
-});
+const runValidate = async () => {
+  try {
+    const report = await api.validate();
+    if (report.errors > 0) {
+      validateBadge.textContent = String(report.errors);
+      validateBadge.hidden = false;
+    } else {
+      validateBadge.hidden = true;
+    }
+    if (report.ok && report.warnings === 0) {
+      showToast('体检通过：0 错误，0 警告', 'ok');
+      setStatus('体检通过：0 错误，0 警告');
+    } else {
+      const lines = report.issues.slice(0, 6).map((i) => `[${i.severity}] ${i.message}`).join('\n');
+      showToast(`体检：${report.errors} 错误，${report.warnings} 警告\n${lines}`, report.errors > 0 ? 'error' : 'warn');
+      setStatus(`体检：${report.errors} 错误，${report.warnings} 警告`, report.errors > 0);
+    }
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : '体检失败', 'error');
+  }
+};
+document.querySelector('#validate-btn')!.addEventListener('click', () => void runValidate());
+document.querySelector('#m-validate')?.addEventListener('click', () => void runValidate());
+
+const openPromptModal = async () => {
+  try {
+    const res = await api.prompt();
+    rawPromptMarkdown = res.prompt;
+    promptContent.innerHTML = renderMarkdown(res.prompt);
+    promptDialog.showModal();
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : '读取规范失败', 'error');
+  }
+};
+document.querySelector('#prompt-btn')!.addEventListener('click', () => void openPromptModal());
+document.querySelector('#m-prompt')?.addEventListener('click', () => void openPromptModal());
 document.querySelector('#close-prompt-btn')!.addEventListener('click', () => promptDialog.close());
 document.querySelector('#copy-prompt-btn')!.addEventListener('click', async () => {
-  await navigator.clipboard.writeText(promptContent.textContent ?? '');
-  setStatus('已复制制图 AI 提示词');
+  await navigator.clipboard.writeText(rawPromptMarkdown);
+  showToast('已复制制图 AI 提示词原文', 'ok');
 });
 
-document.querySelector('#panel-toggle-btn')?.addEventListener('click', () => {
-  document.body.classList.toggle('panel-open');
-});
-document.querySelector('#m-close-panel')?.addEventListener('click', () => {
-  document.body.classList.remove('panel-open');
-});
-document.querySelector('#sheet-handle')?.addEventListener('click', () => {
-  document.body.classList.remove('panel-open');
-});
+panelToggleBtn.addEventListener('click', () => setPanelOpen(!document.body.classList.contains('panel-open')));
+document.querySelector('#m-close-panel')?.addEventListener('click', () => setPanelOpen(false));
+document.querySelector('#sheet-handle')?.addEventListener('click', () => setPanelOpen(false));
 document.querySelector('#m-zoom-in')?.addEventListener('click', () => {
   camera.zoom = Math.min(8, camera.zoom * 1.25);
   draw();
@@ -1232,64 +1578,94 @@ document.querySelector('#m-zoom-out')?.addEventListener('click', () => {
   draw();
 });
 document.querySelector('#m-fit')?.addEventListener('click', fit);
-document.querySelector('#m-mode-pill')?.addEventListener('click', () => {
-  if (mode === 'tilemap' && canWrite()) {
-    document.body.classList.add('panel-open');
-    if (!brushMode) {
-      brushMode = true;
-      renderPalette();
-      draw();
-    }
-  } else {
-    document.body.classList.toggle('panel-open');
-  }
-});
-document.querySelector('#m-refresh')?.addEventListener('click', () => {
-  void reload(true).then(() => setStatus('已刷新'));
-});
-document.querySelector('#m-grid')?.addEventListener('click', () => {
-  gridVisible = !gridVisible;
-  draw();
-});
-document.querySelector('#m-validate')?.addEventListener('click', () => {
-  document.querySelector<HTMLButtonElement>('#validate-btn')?.click();
-});
-document.querySelector('#m-prompt')?.addEventListener('click', () => {
-  document.querySelector<HTMLButtonElement>('#prompt-btn')?.click();
-});
+document.querySelector('#m-refresh')?.addEventListener('click', () => void reload(true).then(() => showToast('已刷新数据', 'ok')));
 document.querySelector('#m-key')?.addEventListener('click', () => {
-  document.querySelector<HTMLButtonElement>('#key-btn')?.click();
+  keyInput.value = '';
+  keyDialog.showModal();
 });
 
+mSegBrowse.addEventListener('click', () => {
+  brushMode = false;
+  activeBrush = null;
+  renderPalette();
+  draw();
+});
+mSegEdit.addEventListener('click', () => {
+  if (mode !== 'tilemap') {
+    showToast('请先进入一张像素 RPG 地图后再编辑', 'warn');
+    return;
+  }
+  if (!canWrite()) {
+    showToast('当前身份为只读，无法编辑', 'warn');
+    return;
+  }
+  brushMode = true;
+  switchTab('palette');
+  setPanelOpen(true);
+  renderPalette();
+  draw();
+});
+
+// Password dialog (never pre-fill stored password mask back!)
 document.querySelector('#key-btn')!.addEventListener('click', () => {
-  keyInput.value = sessionStorage.getItem(KEY_STORAGE) ?? '';
+  keyInput.value = '';
   keyDialog.showModal();
 });
 document.querySelector('#key-close')!.addEventListener('click', () => keyDialog.close());
 document.querySelector('#key-clear')!.addEventListener('click', () => {
   sessionStorage.removeItem(KEY_STORAGE);
   scopes = [];
+  who.textContent = '未登录';
+  who.title = '未登录';
+  who.classList.add('readonly');
   keyDialog.close();
-  setStatus('已清除访问密码');
+  showToast('已清除当前标签页凭证', 'ok');
 });
 document.querySelector('#key-form')!.addEventListener('submit', async () => {
   sessionStorage.setItem(KEY_STORAGE, keyInput.value.trim());
+  keyInput.value = '';
   await boot();
 });
 
+// Custom input dialog (replaces native prompt())
+inputForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const val = inputDialogField.value.trim();
+  closeInputDialog(val || null);
+});
+document.querySelector('#input-cancel-btn')!.addEventListener('click', () => closeInputDialog(null));
+document.querySelector('#input-cancel-x')!.addEventListener('click', () => closeInputDialog(null));
+inputDialog.addEventListener('cancel', (e) => {
+  e.preventDefault();
+  closeInputDialog(null);
+});
+
+// Brush & Tile upload controls
 brushToggleBtn.addEventListener('click', () => {
   brushMode = !brushMode;
   if (!brushMode) activeBrush = null;
   renderPalette();
   draw();
 });
-
+groupSelect.addEventListener('change', () => {
+  activeGroup = groupSelect.value;
+  renderPalette();
+});
 tileSearch.addEventListener('input', () => {
   tileSearchQuery = tileSearch.value;
   renderPalette();
 });
 document.querySelector('#add-tile-btn')!.addEventListener('click', () => openTileDialog());
 document.querySelector('#tile-cancel-btn')!.addEventListener('click', () => tileDialog.close());
+document.querySelector('#tile-cancel-x')!.addEventListener('click', () => tileDialog.close());
+tileColorInput.addEventListener('input', () => {
+  tileColorHex.textContent = tileColorInput.value;
+});
+document.querySelector('#tile-file-btn')!.addEventListener('click', () => tileFileInput.click());
+tileFileInput.addEventListener('change', () => {
+  const f = tileFileInput.files?.[0];
+  tileFileName.textContent = f ? `${f.name} (${Math.round(f.size / 1024)} KB)` : '未选择新文件';
+});
 tileDeleteBtn.addEventListener('click', async () => {
   if (!editingTileId) return;
   if (!confirm(`确认删除/还原砖块「${editingTileId}」？`)) return;
@@ -1297,9 +1673,9 @@ tileDeleteBtn.addEventListener('click', async () => {
     await api.deleteTile(editingTileId);
     tileDialog.close();
     await reload(true);
-    setStatus(`已处理砖块 ${editingTileId}`);
+    showToast(`已处理砖块 ${editingTileId}`, 'ok');
   } catch (error) {
-    setStatus(error instanceof Error ? error.message : '操作失败', true);
+    showToast(error instanceof Error ? error.message : '操作失败', 'error');
   }
 });
 tileForm.addEventListener('submit', async (e) => {
@@ -1334,9 +1710,9 @@ tileForm.addEventListener('submit', async (e) => {
     activeGroup = saved.group;
     tileDialog.close();
     await reload(true);
-    setStatus(`已保存砖块「${saved.name}」(${saved.id})`);
+    showToast(`已保存砖块「${saved.name}」`, 'ok');
   } catch (error) {
-    setStatus(error instanceof Error ? error.message : '保存失败', true);
+    showToast(error instanceof Error ? error.message : '保存失败', 'error');
   }
 });
 
@@ -1348,25 +1724,38 @@ async function boot(): Promise<void> {
     scopes = [];
     overworld = null;
     scene = null;
+    who.textContent = '未登录';
+    who.title = '未登录';
+    who.classList.add('readonly');
     renderCrumbs();
     renderSceneInfo();
+    renderPortalList();
     renderPalette();
     renderInspector();
     keyDialog.showModal();
     setStatus('请先输入访问密码（或粘贴 API Key）。', true);
     return;
   }
+  setLoading(true, '正在验证身份并加载世界…');
   try {
     const me = await api.me();
     scopes = me.scopes;
-    who.textContent = `${me.name} · ${scopes.join('/')}`;
+    who.textContent = canWrite() ? '已登录 · 可编辑' : '已登录 · 只读';
+    who.title = `身份：${me.name} | 权限：${scopes.join(' / ')}`;
+    who.classList.toggle('readonly', !canWrite());
     await reload();
     fit();
     setStatus(canWrite() ? '已连接（可查看/编辑）' : '已连接（只读）');
   } catch (error) {
     scopes = [];
-    setStatus(error instanceof ApiError ? error.message : '无法连接', true);
+    who.textContent = '未登录';
+    who.classList.add('readonly');
+    const msg = error instanceof ApiError ? error.message : '无法连接';
+    setStatus(msg, true);
+    showToast(msg, 'error', () => void boot());
     keyDialog.showModal();
+  } finally {
+    setLoading(false);
   }
 }
 

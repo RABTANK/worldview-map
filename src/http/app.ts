@@ -351,7 +351,12 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   });
 
   await app.register(cors, { origin: [/^http:\/\/localhost:\d+$/, /^http:\/\/127\.0\.0\.1:\d+$/] });
-  await app.register(helmet, { contentSecurityPolicy: false, crossOriginEmbedderPolicy: false });
+  await app.register(helmet, {
+    contentSecurityPolicy: false,
+    crossOriginEmbedderPolicy: false,
+    crossOriginOpenerPolicy: false,
+    originAgentCluster: false,
+  });
 
   // Public endpoints
   app.get('/health', async () => ({ ok: true, service: 'worldview-map', version: '4.0.0' }));
@@ -580,8 +585,15 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       root: webDist,
       prefix: '/',
       decorateReply: true,
+      setHeaders: (res, filePath) => {
+        if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+          res.setHeader('cache-control', 'public, max-age=31536000, immutable');
+        } else if (filePath.endsWith('.html')) {
+          res.setHeader('cache-control', 'no-cache');
+        }
+      },
     });
-    app.get('/', async (_request, reply) => reply.sendFile('index.html'));
+    app.get('/', async (_request, reply) => reply.header('cache-control', 'no-cache').sendFile('index.html'));
   }
 
   return app;

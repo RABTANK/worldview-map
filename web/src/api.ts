@@ -32,17 +32,42 @@ export class Api {
     if (key) headers.authorization = `Bearer ${key}`;
     if (body !== undefined) headers['content-type'] = 'application/json';
     const url = path.startsWith('/') ? `.${path}` : path;
-    const response = await fetch(url, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      cache: 'no-store',
-    });
-    const text = await response.text();
-    const data = text ? JSON.parse(text) : null;
-    if (!response.ok) {
-      throw new ApiError(data?.error?.message ?? response.statusText, data?.error?.code ?? 'HTTP', response.status);
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        cache: 'no-store',
+      });
+    } catch {
+      throw new ApiError('网络连接失败，请稍后重试', 'NETWORK', 0);
     }
+
+    const contentType = response.headers.get('content-type') ?? '';
+    const isJson = contentType.includes('application/json');
+    const text = await response.text();
+    let data: any = null;
+    if (text && isJson) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        throw new ApiError(`服务端返回了无效 JSON（HTTP ${response.status}）`, 'INVALID_JSON', response.status);
+      }
+    }
+
+    if (!response.ok) {
+      const msg =
+        data?.error?.message ??
+        (text && !isJson ? `服务暂时不可用（HTTP ${response.status}）` : response.statusText || `HTTP ${response.status}`);
+      throw new ApiError(msg, data?.error?.code ?? 'HTTP', response.status);
+    }
+
+    if (text && !isJson) {
+      throw new ApiError(`服务端返回了非 JSON 内容（HTTP ${response.status}）`, 'INVALID_CONTENT_TYPE', response.status);
+    }
+
     return data as T;
   }
 
