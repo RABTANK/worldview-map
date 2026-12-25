@@ -604,7 +604,21 @@ function renderTree(): void {
   for (const r of treeData) renderNode(r, 0);
 }
 
+function syncModePill(): void {
+  const pill = document.querySelector<HTMLButtonElement>('#m-mode-pill');
+  if (!pill) return;
+  if (mode === 'tilemap' && brushMode) {
+    const name = activeBrush ? tileById(activeBrush)?.name ?? activeBrush : '未选砖块';
+    pill.textContent = `画笔：${name}`;
+    pill.classList.add('painting');
+  } else {
+    pill.textContent = '浏览模式';
+    pill.classList.remove('painting');
+  }
+}
+
 function renderPalette(): void {
+  syncModePill();
   paletteSection.hidden = mode !== 'tilemap' || !canWrite();
   if (paletteSection.hidden) return;
   brushToggleBtn.textContent = brushMode ? '关闭画笔' : '开启画笔';
@@ -1202,6 +1216,49 @@ document.querySelector('#copy-prompt-btn')!.addEventListener('click', async () =
 
 document.querySelector('#panel-toggle-btn')?.addEventListener('click', () => {
   document.body.classList.toggle('panel-open');
+});
+document.querySelector('#m-close-panel')?.addEventListener('click', () => {
+  document.body.classList.remove('panel-open');
+});
+document.querySelector('#sheet-handle')?.addEventListener('click', () => {
+  document.body.classList.remove('panel-open');
+});
+document.querySelector('#m-zoom-in')?.addEventListener('click', () => {
+  camera.zoom = Math.min(8, camera.zoom * 1.25);
+  draw();
+});
+document.querySelector('#m-zoom-out')?.addEventListener('click', () => {
+  camera.zoom = Math.max(0.005, camera.zoom / 1.25);
+  draw();
+});
+document.querySelector('#m-fit')?.addEventListener('click', fit);
+document.querySelector('#m-mode-pill')?.addEventListener('click', () => {
+  if (mode === 'tilemap' && canWrite()) {
+    document.body.classList.add('panel-open');
+    if (!brushMode) {
+      brushMode = true;
+      renderPalette();
+      draw();
+    }
+  } else {
+    document.body.classList.toggle('panel-open');
+  }
+});
+document.querySelector('#m-refresh')?.addEventListener('click', () => {
+  void reload(true).then(() => setStatus('已刷新'));
+});
+document.querySelector('#m-grid')?.addEventListener('click', () => {
+  gridVisible = !gridVisible;
+  draw();
+});
+document.querySelector('#m-validate')?.addEventListener('click', () => {
+  document.querySelector<HTMLButtonElement>('#validate-btn')?.click();
+});
+document.querySelector('#m-prompt')?.addEventListener('click', () => {
+  document.querySelector<HTMLButtonElement>('#prompt-btn')?.click();
+});
+document.querySelector('#m-key')?.addEventListener('click', () => {
+  document.querySelector<HTMLButtonElement>('#key-btn')?.click();
 });
 
 document.querySelector('#key-btn')!.addEventListener('click', () => {

@@ -262,7 +262,7 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
 .mobile-only { display: none; }
 
 @media (max-width: 900px) {
-  .mobile-only { display: inline-flex; align-items: center; }
+  .mobile-only { display: inline-flex; align-items: center; justify-content: center; }
   body {
     height: 100dvh;
     overflow: hidden;
@@ -270,73 +270,133 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
     -webkit-tap-highlight-color: transparent;
   }
   .top {
-    padding: 0.45rem 0.6rem;
-    gap: 0.35rem;
-    flex-direction: column;
-    align-items: stretch;
+    height: 48px;
+    padding: 0 0.5rem;
+    gap: 0.4rem;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
   }
-  .brand small { display: none; }
-  .mark { width: 1.75rem; height: 1.75rem; font-size: 0.85rem; }
+  .brand, .who, #refresh-btn, #zoom-out, #fit-btn, #zoom-in, #grid-btn, #validate-btn, #prompt-btn, #key-btn, .top-actions .text-link {
+    display: none !important;
+  }
   #crumbs {
+    flex: 1;
+    min-width: 0;
     overflow-x: auto;
     flex-wrap: nowrap;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
   }
   #crumbs::-webkit-scrollbar { display: none; }
-  .top-actions {
-    overflow-x: auto;
-    flex-wrap: nowrap;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-    padding-bottom: 2px;
-  }
-  .top-actions::-webkit-scrollbar { display: none; }
-  .top-actions button, .top-actions .text-link {
+  #crumbs button {
     white-space: nowrap;
     flex-shrink: 0;
+    padding: 0.25rem 0.55rem;
+    font-size: 0.8rem;
+  }
+  .top-actions {
+    flex-wrap: nowrap;
+    gap: 0.3rem;
+    flex-shrink: 0;
+  }
+  #back-btn, #panel-toggle-btn {
     min-height: 34px;
-    padding: 0.3rem 0.65rem;
+    padding: 0.25rem 0.65rem;
+    font-size: 0.82rem;
+    white-space: nowrap;
   }
   .workspace {
     position: relative;
     display: block;
-    height: calc(100dvh - 102px);
+    height: calc(100dvh - 48px);
   }
   .stage {
     position: absolute;
     inset: 0;
     min-height: 0;
   }
-  .hint {
-    left: 0.5rem;
-    right: 0.5rem;
-    bottom: 0.5rem;
-    font-size: 0.72rem;
-    max-width: none;
+  .mobile-fab {
+    position: absolute;
+    right: 0.7rem;
+    bottom: 1.2rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    z-index: 10;
   }
+  .mobile-fab button {
+    width: 42px;
+    height: 42px;
+    border-radius: 999px;
+    background: rgba(20, 23, 32, 0.88);
+    border: 1px solid var(--line);
+    color: var(--ink);
+    font-size: 1.2rem;
+    padding: 0;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  }
+  .mobile-mode-pill {
+    position: absolute;
+    left: 0.7rem;
+    bottom: 1.2rem;
+    z-index: 10;
+    min-height: 36px;
+    padding: 0 0.85rem;
+    border-radius: 999px;
+    background: rgba(20, 23, 32, 0.9);
+    border: 1px solid var(--accent-2);
+    color: var(--accent-2);
+    font-size: 0.8rem;
+    font-weight: 600;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  }
+  .mobile-mode-pill.painting {
+    border-color: var(--accent);
+    color: #f7d996;
+    background: rgba(58, 46, 24, 0.92);
+  }
+  .hint { display: none; }
   .panel {
     position: absolute;
     left: 0;
     right: 0;
     bottom: 0;
-    max-height: 62dvh;
+    max-height: 68dvh;
     border-left: 0;
     border-top: 1px solid var(--accent);
-    border-radius: 14px 14px 0 0;
+    border-radius: 16px 16px 0 0;
     box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.55);
     transform: translateY(105%);
-    transition: transform 0.2s ease;
-    z-index: 20;
-    padding-bottom: calc(1.2rem + env(safe-area-inset-bottom));
+    transition: transform 0.22s ease;
+    z-index: 25;
+    padding: 0.45rem 0.9rem calc(1.2rem + env(safe-area-inset-bottom));
   }
   body.panel-open .panel {
     transform: translateY(0);
   }
+  .sheet-handle {
+    display: block;
+    width: 40px;
+    height: 4px;
+    border-radius: 999px;
+    background: #485069;
+    margin: 0.2rem auto 0.65rem;
+  }
+  .mobile-quick-actions {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 0.35rem;
+    margin-bottom: 0.6rem;
+  }
+  .mobile-quick-actions button {
+    min-height: 36px;
+    font-size: 0.82rem;
+  }
   .palette {
-    grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(88px, 1fr));
   }
   .swatch {
-    min-height: 34px;
+    min-height: 38px;
   }
 }

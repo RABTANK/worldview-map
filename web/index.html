@@ -26,7 +26,7 @@
         <button type="button" id="grid-btn">网格</button>
         <button type="button" id="validate-btn">体检</button>
         <button type="button" id="prompt-btn">制图规范</button>
-        <button type="button" id="panel-toggle-btn" class="mobile-only">面板</button>
+        <button type="button" id="panel-toggle-btn" class="mobile-only">菜单</button>
         <button type="button" id="key-btn">访问密码</button>
         <a class="text-link" href="./docs">API</a>
       </div>
@@ -34,9 +34,24 @@
     <main class="workspace">
       <section class="stage" id="stage">
         <canvas id="map-canvas" tabindex="0" aria-label="世界观地图画布"></canvas>
+        <div class="mobile-fab mobile-only" aria-label="地图缩放控件">
+          <button type="button" id="m-zoom-in" aria-label="放大">+</button>
+          <button type="button" id="m-zoom-out" aria-label="缩小">−</button>
+          <button type="button" id="m-fit" aria-label="适配">⌖</button>
+        </div>
+        <button type="button" id="m-mode-pill" class="mobile-mode-pill mobile-only">浏览中</button>
         <p id="hint" class="hint"></p>
       </section>
       <aside class="panel">
+        <div class="sheet-handle mobile-only" id="sheet-handle"></div>
+        <div class="mobile-quick-actions mobile-only">
+          <button type="button" id="m-refresh">刷新</button>
+          <button type="button" id="m-grid">网格</button>
+          <button type="button" id="m-validate">体检</button>
+          <button type="button" id="m-prompt">规范</button>
+          <button type="button" id="m-key">密码</button>
+          <button type="button" id="m-close-panel">收起</button>
+        </div>
         <section>
           <h2>当前视图</h2>
           <div id="scene-info" class="info-box"></div>
