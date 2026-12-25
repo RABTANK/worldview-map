@@ -84,22 +84,40 @@ let hoveredPortal: Portal | null = null;
 let activeLayer: LayerKey = 'object';
 let activeBrush: string | null = null;
 let tileAssets: TileAsset[] = [];
+let tileAssetMap = new Map<string, TileAsset>();
+let tileAssetsLoaded = false;
 let tileGroups: TileGroupSummary[] = [];
 let activeGroup = '全部';
 let tileSearchQuery = '';
 let editingTileId: string | null = null;
 
-// 64x64 spatial chunk index for fast viewport culling on huge (up to 16k) maps
+// 64x64 spatial chunk index + 1px/tile overview bitmap for 60 FPS on huge maps
 const CHUNK_SIZE = 64;
 type ChunkTile = { x: number; y: number; tile: string };
 let sceneChunks: Record<LayerKey, Map<string, ChunkTile[]>> | null = null;
+let sceneOverview: HTMLCanvasElement | null = null;
 let sceneChunksRev = -1;
 let sceneChunksMapId = '';
 let drawRafPending = false;
 
+function tileById(id: string): TileAsset | undefined {
+  return tileAssetMap.get(id);
+}
+
+function parseRgb(hex: string | undefined): [number, number, number] {
+  if (!hex || hex === 'transparent') return [136, 136, 136];
+  let body = hex.trim().replace('#', '');
+  if (body.length === 3) body = body.split('').map((c) => c + c).join('');
+  if (body.length !== 6) return [136, 136, 136];
+  const v = Number.parseInt(body, 16);
+  if (!Number.isFinite(v)) return [136, 136, 136];
+  return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+}
+
 function rebuildSceneChunks(): void {
   if (!scene) {
     sceneChunks = null;
+    sceneOverview = null;
     sceneChunksMapId = '';
     sceneChunksRev = -1;
     return;
@@ -110,6 +128,27 @@ function rebuildSceneChunks(): void {
     object: new Map(),
     overhead: new Map(),
   };
+  const mw = scene.map.width;
+  const mh = scene.map.height;
+  const useOverview = mw <= 4096 && mh <= 4096;
+  let overview: HTMLCanvasElement | null = null;
+  let imgData: ImageData | null = null;
+  let opx: Uint8ClampedArray | null = null;
+  if (useOverview) {
+    overview = document.createElement('canvas');
+    overview.width = mw;
+    overview.height = mh;
+    const octx = overview.getContext('2d')!;
+    imgData = octx.createImageData(mw, mh);
+    opx = imgData.data;
+    const bg = scene.map.baseTile ? parseRgb(tileAssetMap.get(scene.map.baseTile)?.color) : [20, 23, 32];
+    for (let i = 0; i < opx.length; i += 4) {
+      opx[i] = bg[0];
+      opx[i + 1] = bg[1];
+      opx[i + 2] = bg[2];
+      opx[i + 3] = 255;
+    }
+  }
   for (const layer of LAYER_KEYS) {
     const data = scene.layers[layer];
     for (const [k, tile] of Object.entries(data)) {
@@ -117,6 +156,7 @@ function rebuildSceneChunks(): void {
       if (comma === -1) continue;
       const x = Number(k.slice(0, comma));
       const y = Number(k.slice(comma + 1));
+      if (x < 0 || y < 0 || x >= mw || y >= mh) continue;
       const cx = Math.floor(x / CHUNK_SIZE);
       const cy = Math.floor(y / CHUNK_SIZE);
       const ck = `${cx},${cy}`;
@@ -126,9 +166,24 @@ function rebuildSceneChunks(): void {
         built[layer].set(ck, list);
       }
       list.push({ x, y, tile });
+      if (opx) {
+        const asset = tileAssetMap.get(tile);
+        if (!asset || asset.color !== 'transparent') {
+          const [r, g, b] = parseRgb(asset?.color);
+          const idx = (y * mw + x) * 4;
+          opx[idx] = r;
+          opx[idx + 1] = g;
+          opx[idx + 2] = b;
+          opx[idx + 3] = 255;
+        }
+      }
     }
   }
+  if (overview && imgData) {
+    overview.getContext('2d')!.putImageData(imgData, 0, 0);
+  }
   sceneChunks = built;
+  sceneOverview = overview;
   sceneChunksMapId = scene.map.id;
   sceneChunksRev = scene.map.revision;
 }
@@ -142,13 +197,8 @@ function scheduleDraw(): void {
   });
 }
 
-function tileById(id: string): TileAsset | undefined {
-  return tileAssets.find((t) => t.id === id);
-}
-
 setOnTileImageReady(() => {
-  draw();
-  renderPalette();
+  scheduleDraw();
 });
 
 let dragging: { type: 'pan' | 'node'; startX: number; startY: number; nodeId?: string; moved: boolean } | null = null;
@@ -365,50 +415,62 @@ function drawTilemap(width: number, height: number): void {
 
   ctx.imageSmoothingEnabled = false;
 
-  // Lazy baseTile rendering (avoids materializing millions of cells on 16k maps)
-  if (scene.map.baseTile && maxTx >= minTx && maxTy >= minTy) {
-    const baseAsset = tileById(scene.map.baseTile);
-    if (scaledTs < 3) {
-      ctx.fillStyle = baseAsset?.color && baseAsset.color !== 'transparent' ? baseAsset.color : '#2a4a2a';
-      ctx.fillRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
-    } else {
-      const sprite = getTileSprite(scene.map.baseTile, baseAsset?.color);
-      const drawW = Math.ceil(scaledTs);
-      const drawH = Math.ceil(scaledTs);
-      for (let y = minTy; y <= maxTy; y++) {
-        const py = Math.round(worldToScreen(camera, width, height, 0, y * ts).y);
-        for (let x = minTx; x <= maxTx; x++) {
-          const px = Math.round(worldToScreen(camera, width, height, x * ts, 0).x);
-          ctx.drawImage(sprite, px, py, drawW, drawH);
+  // Fast path: zoomed-out overview bitmap (1 drawImage call instead of 340k!)
+  if (scaledTs < 4 && sceneOverview) {
+    ctx.drawImage(
+      sceneOverview,
+      Math.round(tl.x),
+      Math.round(tl.y),
+      Math.max(1, Math.ceil(br.x - tl.x)),
+      Math.max(1, Math.ceil(br.y - tl.y)),
+    );
+  } else {
+    // Lazy baseTile rendering (avoids materializing millions of cells on 16k maps)
+    if (scene.map.baseTile && maxTx >= minTx && maxTy >= minTy) {
+      const baseAsset = tileById(scene.map.baseTile);
+      if (scaledTs < 3) {
+        ctx.fillStyle = baseAsset?.color && baseAsset.color !== 'transparent' ? baseAsset.color : '#2a4a2a';
+        ctx.fillRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+      } else {
+        const sprite = getTileSprite(scene.map.baseTile, baseAsset?.color);
+        const drawW = Math.ceil(scaledTs);
+        const drawH = Math.ceil(scaledTs);
+        for (let y = minTy; y <= maxTy; y++) {
+          const py = Math.round(worldToScreen(camera, width, height, 0, y * ts).y);
+          for (let x = minTx; x <= maxTx; x++) {
+            const px = Math.round(worldToScreen(camera, width, height, x * ts, 0).x);
+            ctx.drawImage(sprite, px, py, drawW, drawH);
+          }
         }
       }
     }
-  }
 
-  // Only traverse visible 64x64 chunks
-  const minCx = Math.floor(minTx / CHUNK_SIZE);
-  const maxCx = Math.floor(maxTx / CHUNK_SIZE);
-  const minCy = Math.floor(minTy / CHUNK_SIZE);
-  const maxCy = Math.floor(maxTy / CHUNK_SIZE);
-  const drawW = Math.max(1, Math.ceil(scaledTs));
-  const drawH = Math.max(1, Math.ceil(scaledTs));
+    // Only traverse visible 64x64 chunks
+    const minCx = Math.floor(minTx / CHUNK_SIZE);
+    const maxCx = Math.floor(maxTx / CHUNK_SIZE);
+    const minCy = Math.floor(minTy / CHUNK_SIZE);
+    const maxCy = Math.floor(maxTy / CHUNK_SIZE);
+    const drawW = Math.max(1, Math.ceil(scaledTs));
+    const drawH = Math.max(1, Math.ceil(scaledTs));
 
-  if (sceneChunks && maxTx >= minTx && maxTy >= minTy) {
-    for (const layer of LAYER_KEYS) {
-      const layerChunks = sceneChunks[layer];
-      for (let cy = minCy; cy <= maxCy; cy++) {
-        for (let cx = minCx; cx <= maxCx; cx++) {
-          const list = layerChunks.get(`${cx},${cy}`);
-          if (!list) continue;
-          for (const entry of list) {
-            if (entry.x < minTx || entry.x > maxTx || entry.y < minTy || entry.y > maxTy) continue;
-            const pos = worldToScreen(camera, width, height, entry.x * ts, entry.y * ts);
-            if (scaledTs < 2.5) {
-              ctx.fillStyle = tileById(entry.tile)?.color || '#888888';
-              ctx.fillRect(Math.round(pos.x), Math.round(pos.y), drawW, drawH);
-            } else {
-              const sprite = getTileSprite(entry.tile, tileById(entry.tile)?.color);
-              ctx.drawImage(sprite, Math.round(pos.x), Math.round(pos.y), drawW, drawH);
+    if (sceneChunks && maxTx >= minTx && maxTy >= minTy) {
+      for (const layer of LAYER_KEYS) {
+        const layerChunks = sceneChunks[layer];
+        for (let cy = minCy; cy <= maxCy; cy++) {
+          for (let cx = minCx; cx <= maxCx; cx++) {
+            const list = layerChunks.get(`${cx},${cy}`);
+            if (!list) continue;
+            for (const entry of list) {
+              if (entry.x < minTx || entry.x > maxTx || entry.y < minTy || entry.y > maxTy) continue;
+              const pos = worldToScreen(camera, width, height, entry.x * ts, entry.y * ts);
+              const asset = tileAssetMap.get(entry.tile);
+              if (scaledTs < 2.5) {
+                ctx.fillStyle = asset?.color || '#888888';
+                ctx.fillRect(Math.round(pos.x), Math.round(pos.y), drawW, drawH);
+              } else {
+                const sprite = getTileSprite(entry.tile, asset?.color);
+                ctx.drawImage(sprite, Math.round(pos.x), Math.round(pos.y), drawW, drawH);
+              }
             }
           }
         }
@@ -599,7 +661,9 @@ function renderPalette(): void {
   });
 
   paletteEl.replaceChildren();
-  for (const asset of filtered) {
+  const MAX_VISIBLE_PALETTE = activeGroup === '全部' && !q ? 120 : 1200;
+  const shown = filtered.slice(0, MAX_VISIBLE_PALETTE);
+  for (const asset of shown) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'swatch';
@@ -619,6 +683,14 @@ function renderPalette(): void {
       draw();
     });
     paletteEl.append(btn);
+  }
+  if (filtered.length > shown.length) {
+    const note = document.createElement('p');
+    note.className = 'muted';
+    note.style.gridColumn = '1 / -1';
+    note.style.margin = '0.35rem 0 0';
+    note.textContent = `当前仅显示前 ${shown.length} / ${filtered.length} 个砖块，请点上方分组或输入关键词筛选。`;
+    paletteEl.append(note);
   }
 }
 
@@ -799,15 +871,24 @@ function renderInspector(): void {
   }
 }
 
-async function reload(): Promise<void> {
-  const [ow, tr, tl] = await Promise.all([api.overworld(), api.tree(), api.tiles()]);
+async function reload(forceReloadTiles = false): Promise<void> {
+  const [ow, tr, tl] = await Promise.all([
+    api.overworld(),
+    api.tree(),
+    forceReloadTiles || !tileAssetsLoaded ? api.tiles() : Promise.resolve(null),
+  ]);
   overworld = ow;
   treeData = tr.tree;
-  tileAssets = tl.tiles;
-  tileGroups = tl.groups;
-  syncTileAssets(tileAssets);
+  if (tl) {
+    tileAssets = tl.tiles;
+    tileAssetMap = new Map(tileAssets.map((t) => [t.id, t]));
+    tileGroups = tl.groups;
+    tileAssetsLoaded = true;
+    syncTileAssets(tileAssets);
+  }
   if (mode === 'tilemap' && scene) {
     scene = await api.scene(scene.map.id);
+    rebuildSceneChunks();
   }
   renderCrumbs();
   renderSceneInfo();
@@ -833,11 +914,27 @@ async function openScene(mapId: string, pushHistory: boolean): Promise<void> {
   if (pushHistory) {
     backStack.push({ mode, mapId: scene?.map.id ?? null });
   }
-  scene = await api.scene(mapId);
+  const [nextScene, tl] = await Promise.all([
+    api.scene(mapId),
+    !tileAssetsLoaded ? api.tiles() : Promise.resolve(null),
+  ]);
+  if (tl) {
+    tileAssets = tl.tiles;
+    tileAssetMap = new Map(tileAssets.map((t) => [t.id, t]));
+    tileGroups = tl.groups;
+    tileAssetsLoaded = true;
+    syncTileAssets(tileAssets);
+  }
+  scene = nextScene;
   mode = 'tilemap';
   selectedNodeId = null;
   selectedTile = null;
-  await reload();
+  rebuildSceneChunks();
+  renderCrumbs();
+  renderSceneInfo();
+  renderTree();
+  renderPalette();
+  renderInspector();
   fit();
 }
 
@@ -1019,7 +1116,7 @@ document.querySelector('#back-btn')!.addEventListener('click', () => {
 });
 
 document.querySelector('#refresh-btn')!.addEventListener('click', () => {
-  void reload().then(() => setStatus('已刷新'));
+  void reload(true).then(() => setStatus('已刷新'));
 });
 
 document.querySelector('#fit-btn')!.addEventListener('click', fit);
@@ -1084,7 +1181,7 @@ tileDeleteBtn.addEventListener('click', async () => {
   try {
     await api.deleteTile(editingTileId);
     tileDialog.close();
-    await reload();
+    await reload(true);
     setStatus(`已处理砖块 ${editingTileId}`);
   } catch (error) {
     setStatus(error instanceof Error ? error.message : '操作失败', true);
@@ -1121,7 +1218,7 @@ tileForm.addEventListener('submit', async (e) => {
     activeBrush = saved.id;
     activeGroup = saved.group;
     tileDialog.close();
-    await reload();
+    await reload(true);
     setStatus(`已保存砖块「${saved.name}」(${saved.id})`);
   } catch (error) {
     setStatus(error instanceof Error ? error.message : '保存失败', true);
