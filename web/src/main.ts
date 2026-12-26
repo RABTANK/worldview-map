@@ -561,7 +561,9 @@ function drawTilemap(width: number, height: number): void {
 
   ctx.imageSmoothingEnabled = false;
 
-  if (scaledTs < 4 && sceneOverview) {
+  const visibleCells = Math.max(0, maxTx - minTx + 1) * Math.max(0, maxTy - minTy + 1);
+  // Keep crisp overview bitmap when zoomed out OR when too many cells are visible (prevents zoom freeze!)
+  if ((scaledTs < 8 || visibleCells > 16000) && sceneOverview) {
     ctx.drawImage(
       sceneOverview,
       Math.round(tl.x),
@@ -572,19 +574,24 @@ function drawTilemap(width: number, height: number): void {
   } else {
     if (scene.map.baseTile && maxTx >= minTx && maxTy >= minTy) {
       const baseAsset = tileById(scene.map.baseTile);
-      if (scaledTs < 3) {
+      if (scaledTs < 6) {
         ctx.fillStyle = baseAsset?.color && baseAsset.color !== 'transparent' ? baseAsset.color : '#2a4a2a';
         ctx.fillRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
       } else {
         const sprite = getTileSprite(scene.map.baseTile, baseAsset?.color);
         const drawW = Math.ceil(scaledTs);
         const drawH = Math.ceil(scaledTs);
-        for (let y = minTy; y <= maxTy; y++) {
-          const py = Math.round(worldToScreen(camera, width, height, 0, y * ts).y);
-          for (let x = minTx; x <= maxTx; x++) {
-            const px = Math.round(worldToScreen(camera, width, height, x * ts, 0).x);
-            ctx.drawImage(sprite, px, py, drawW, drawH);
+        if (sprite) {
+          for (let y = minTy; y <= maxTy; y++) {
+            const py = Math.round(worldToScreen(camera, width, height, 0, y * ts).y);
+            for (let x = minTx; x <= maxTx; x++) {
+              const px = Math.round(worldToScreen(camera, width, height, x * ts, 0).x);
+              ctx.drawImage(sprite, px, py, drawW, drawH);
+            }
           }
+        } else {
+          ctx.fillStyle = baseAsset?.color || '#2a4a2a';
+          ctx.fillRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
         }
       }
     }
@@ -607,12 +614,12 @@ function drawTilemap(width: number, height: number): void {
               if (entry.x < minTx || entry.x > maxTx || entry.y < minTy || entry.y > maxTy) continue;
               const pos = worldToScreen(camera, width, height, entry.x * ts, entry.y * ts);
               const asset = tileAssetMap.get(entry.tile);
-              if (scaledTs < 2.5) {
-                ctx.fillStyle = asset?.color || '#888888';
-                ctx.fillRect(Math.round(pos.x), Math.round(pos.y), drawW, drawH);
-              } else {
-                const sprite = getTileSprite(entry.tile, asset?.color);
+              const sprite = getTileSprite(entry.tile, asset?.color);
+              if (sprite) {
                 ctx.drawImage(sprite, Math.round(pos.x), Math.round(pos.y), drawW, drawH);
+              } else if (asset?.color && asset.color !== 'transparent') {
+                ctx.fillStyle = asset.color;
+                ctx.fillRect(Math.round(pos.x), Math.round(pos.y), drawW, drawH);
               }
             }
           }
@@ -877,7 +884,13 @@ function renderPalette(): void {
     const icon = document.createElement('canvas');
     icon.width = 16;
     icon.height = 16;
-    icon.getContext('2d')!.drawImage(getTileSprite(asset.id, asset.color), 0, 0, 16, 16);
+    const ictx = icon.getContext('2d')!;
+    const sp = getTileSprite(asset.id, asset.color);
+    if (sp) ictx.drawImage(sp, 0, 0, 16, 16);
+    else {
+      ictx.fillStyle = asset.color && asset.color !== 'transparent' ? asset.color : '#666';
+      ictx.fillRect(0, 0, 16, 16);
+    }
     const label = document.createElement('span');
     label.textContent = asset.name;
     btn.append(icon, label);
